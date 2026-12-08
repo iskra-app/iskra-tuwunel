@@ -115,3 +115,7 @@ Iskra retains Tuwunel's [per-device limit](../src/core/config/encryption.rs) acr
 ### Matrix Rust SDK driver
 
 The [optional client package](../tests/sdk-swift/Package.swift) depends on the [Apache-2.0 Swift bindings](https://github.com/matrix-org/matrix-rust-components-swift/blob/462ae1a446cd3294158c8353468a6d6fe66c71d9/LICENSE) at release 26.08.11. The pin matches the version used by Iskra. SwiftPM supplies the published FFI binary so the [cold start test](TESTING.md#matrix-rust-sdk-cold-start) exercises the client's crypto and sync implementation. No SDK code is vendored or linked into the homeserver. The native test harness remains optional and does not change Complement's baseline.
+
+## Backup version errors
+
+[PR 753](https://github.com/matrix-construct/tuwunel/pull/753) merged as [`cfb416973`](https://github.com/matrix-construct/tuwunel/commit/cfb41697345603bf5cab5a3054a619fce350f90b). The fork took [changl's original `8dd18b9e7`](https://github.com/matrix-construct/tuwunel/commit/8dd18b9e703564ddfa6c33c30191b31f2407f662) without changing any of its four files. The affected manifests inherit Apache-2.0 from the workspace. Its license file matches the fork's blob `a2b8feec0bf6da5b76c41e9c6fe5515c3048d8b3`. Preserve the [metadata error fixture](TESTING.md#missing-backup-versions-and-storage-errors) and the bounded scan over this user's version prefix during a future sync. This change covers read errors, including undecodable rows. JSON objects with missing required fields and reads of session data require separate checks.

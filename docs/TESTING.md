@@ -880,3 +880,18 @@ TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1 nice -
 ```
 
 Both HTTP targets passed. The same Cargo options with `clippy --profile test` in place of `test` and `--test sdk_swift` added passed, as did nightly formatting and ShellCheck on the script.
+
+### Missing backup versions and storage errors
+
+An absent [current backup](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv3room_keysversion) or [named backup](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv3room_keysversionversion) returns HTTP 404. A failure to read an existing record must not tell the client the backup disappeared. [Synapse](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/handlers/e2e_room_keys.py#L362-L395) treats a missing version separately from other storage failures.
+
+The [upstream regression](../src/main/tests/backup_read_errors.rs) first checks genuine absence. It then tests malformed JSON, truncated JSON, invalid UTF-8, an unreadable version name, an unrelated account and a storage failure during update. Only this fixture's disposable database is used. It must see HTTP 500 for the failures and zero request panics.
+
+```sh
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1 nice -n 10 cargo +stable test --locked \
+  --no-default-features -p tuwunel --config 'profile.test.package.tuwunel_service.debug=0' \
+  --config 'profile.test.package.tuwunel_api_client.debug=0' --jobs 1 \
+  --test backup_read_errors --test backup_put_race --test backup_delete
+```
+
+With only the new test on the `14e980e20` server, six metadata reads returned 404 instead of 500. Both GET forms failed on each of the three invalid encodings. With [the upstream fix](UPSTREAM.md#backup-version-errors) all three targets passed on macOS, including the storage fault, version replacement and deletion tests.
