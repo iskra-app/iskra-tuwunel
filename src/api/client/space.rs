@@ -1,5 +1,5 @@
 use std::{
-	collections::{BTreeSet, VecDeque},
+	collections::{BTreeMap, BTreeSet},
 	convert::identity,
 	str::FromStr,
 };
@@ -11,7 +11,8 @@ use futures::{
 	stream::{once, unfold},
 };
 use ruma::{
-	OwnedRoomId, OwnedServerName, RoomId, UInt, UserId, api::client::space::get_hierarchy,
+	OwnedRoomId, OwnedServerName, RoomId, UInt, UserId,
+	api::{client::space::get_hierarchy, federation::space::SpaceHierarchyParentSummary},
 };
 use tuwunel_core::{
 	Err, Result, debug_error, error,
@@ -34,6 +35,8 @@ use tuwunel_service::{
 };
 
 use crate::Ruma;
+
+type Via = SmallVec<[OwnedServerName; 1]>;
 
 /// Inputs for [`get_client_hierarchy`], shared by the client-server
 /// `/hierarchy` route and the admin room-hierarchy endpoint.
@@ -115,9 +118,6 @@ pub async fn get_client_hierarchy(
 	services: &Services,
 	args: HierarchyArgs<'_>,
 ) -> Result<get_hierarchy::v1::Response> {
-	type Via = SmallVec<[OwnedServerName; 1]>;
-	type QueueItem = (OwnedRoomId, Via, usize);
-
 	let HierarchyArgs {
 		sender_user,
 		room_id,
@@ -165,42 +165,27 @@ pub async fn get_client_hierarchy(
 		| Ok(Accessibility::Accessible(s)) => s,
 	};
 
-	// Seed the depth-first traversal: root is already visited; its children
-	// form the initial queue at depth 1.
-	let initial_queue: VecDeque<QueueItem> = max_depth
-		.gt(&0)
-		.then(|| {
-			get_parent_children_via(&root_summary, suggested_only)
-				.filter(|(room_id_, _)| room_id.ne(room_id_))
-				.map(|(room_id, via)| {
-					let via = match bypass_visibility {
-						| true => Via::new(),
-						| false => via.collect(),
-					};
-
-					(room_id, via, 1_usize)
-				})
-		})
-		.into_iter()
-		.flatten()
-		.collect();
+	// The root was fetched above and is the first room in the response.
+	let visited = BTreeMap::from([(room_id.to_owned(), 0)]);
+	let mut pending = Vec::new();
+	push_children(&mut pending, &root_summary, 0, &visited, &args);
 
 	// Short IDs of rooms already returned on previous pages; skip them in output
 	// but still traverse their children to preserve depth-first order.
 	let skip_ids: BTreeSet<ShortRoomId> = skip_room_ids.iter().copied().collect();
 
-	let initial_state = (initial_queue, BTreeSet::from([room_id.to_owned()]));
-
 	// Stream all accessible rooms in depth-first order: root first, then
-	// descendants discovered by unfolding the queue.
+	// descendants discovered by unfolding the stack.
 	let rooms = once(ready(Some(root_summary)))
-		.chain(unfold(initial_state, async |(mut queue, mut visited)| {
-			let (current_room, via, depth) = queue.pop_front()?;
+		.chain(unfold((pending, visited), async |(mut pending, mut visited)| {
+			let (current_room, via, depth) = pending.pop()?;
 
-			// Cycle guard: a room reachable via multiple parents is only
-			// visited (and queued for children) once.
-			if visited.contains(&current_room) {
-				return Some((None, (queue, visited)));
+			// A shorter path can reach descendants the depth limit cut off earlier.
+			if visited
+				.get(&current_room)
+				.is_some_and(|&seen| seen <= depth)
+			{
+				return Some((None, (pending, visited)));
 			}
 
 			match services
@@ -211,31 +196,23 @@ pub async fn get_client_hierarchy(
 				| Err(e) if !e.is_not_found() => {
 					error!(?current_room, ?depth, "space child error: {e}");
 
-					Some((None, (queue, visited)))
+					Some((None, (pending, visited)))
 				},
 				| Err(_) | Ok(Accessibility::Inaccessible) => {
 					trace!(?current_room, ?depth, "child inaccessible or not found");
 
-					Some((None, (queue, visited)))
+					Some((None, (pending, visited)))
 				},
 				| Ok(Accessibility::Accessible(s)) => {
-					visited.insert(current_room);
+					// An unbounded admin walk can expand each room fully on its first visit.
+					let visit_depth = if max_depth == usize::MAX { 0 } else { depth };
+					let first_visit = visited
+						.insert(current_room, visit_depth)
+						.is_none();
 
-					// Enqueue children only while within the depth budget.
-					if depth < max_depth {
-						get_parent_children_via(&s, suggested_only)
-							.filter(|(child, _)| !visited.contains(child))
-							.for_each(|(child, via)| {
-								let via = match bypass_visibility {
-									| true => Via::new(),
-									| false => via.collect(),
-								};
+					push_children(&mut pending, &s, depth, &visited, &args);
 
-								queue.push_back((child, via, depth.saturating_add(1)));
-							});
-					}
-
-					Some((Some(s), (queue, visited)))
+					Some((first_visit.then_some(s), (pending, visited)))
 				},
 			}
 		}))
@@ -302,4 +279,32 @@ pub async fn get_client_hierarchy(
 		.map(ToString::to_string);
 
 	Ok(get_hierarchy::v1::Response { rooms, next_batch })
+}
+
+fn push_children(
+	pending: &mut Vec<(OwnedRoomId, Via, usize)>,
+	parent: &SpaceHierarchyParentSummary,
+	depth: usize,
+	visited: &BTreeMap<OwnedRoomId, usize>,
+	args: &HierarchyArgs<'_>,
+) {
+	if depth >= args.max_depth {
+		return;
+	}
+
+	let child_depth = depth.saturating_add(1);
+	// Popping the stack must yield children in the order supplied by the summary.
+	for (child, via) in get_parent_children_via(parent, args.suggested_only).rev() {
+		if visited
+			.get(&child)
+			.is_none_or(|&seen| child_depth < seen)
+		{
+			let via = if args.bypass_visibility {
+				Via::new()
+			} else {
+				via.collect()
+			};
+			pending.push((child, via, child_depth));
+		}
+	}
 }

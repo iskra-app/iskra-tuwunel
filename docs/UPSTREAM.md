@@ -20,5 +20,6 @@ The left count belongs to the local checkout. The right count belongs to upstrea
 | Category | Difference | Portability |
 | --- | --- | --- |
 | `infrastructure` | Fork guidance, audit, roadmap, pinned upstream test image and optional tester callback address | The published-image control and callback override work with the existing Complement harness. Upstream's book and stored test expectations are the reference at the common base. |
+| `upstream-ready` | Depth-first space hierarchy traversal across pages and an HTTP regression for nested spaces with shared descendants | Implements the standard Matrix endpoint. It uses the existing visibility rules, summary order, depth limit and cursor representation. [Implementation](../src/api/client/space.rs) · [Regression](../src/main/tests/hierarchy_depth_first.rs) |
 
 Use `fork-specific` for deliberate Iskra behavior and `experimental` for opt-in proposals. A candidate for upstream can be reviewed or cherry-picked independently. Upstream submission is a separate maintainer decision.
