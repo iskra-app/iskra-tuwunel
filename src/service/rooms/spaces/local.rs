@@ -1,7 +1,8 @@
 use futures::{FutureExt, StreamExt, TryFutureExt, future::join5};
 use ruma::{
-	RoomId, api::federation::space::SpaceHierarchyParentSummary as ParentSummary,
-	events::space::child::HierarchySpaceChildEvent, room::RoomSummary, serde::Raw,
+	RoomId,
+	api::federation::space::SpaceHierarchyParentSummary as ParentSummary,
+	room::{RoomSummary, RoomType},
 };
 use tuwunel_core::{
 	Err, Error, Result, debug, error, implement,
@@ -34,7 +35,7 @@ pub(super) async fn get_summary_and_children_local(
 		},
 		| Ok(Cached {
 			expires,
-			summary: Some(cached),
+			summary: Some(mut cached),
 			provenance,
 		}) if !timepoint_has_passed(expires)
 			&& cached.summary.room_id == current_room
@@ -58,6 +59,10 @@ pub(super) async fn get_summary_and_children_local(
 				.await?;
 
 			if local == still_local {
+				// Entries written by older versions can carry children on ordinary rooms.
+				if cached.summary.room_type != Some(RoomType::Space) {
+					cached.children_state.clear();
+				}
 				return Ok(accessible
 					.then_some(Accessible(cached))
 					.unwrap_or(Inaccessible));
@@ -88,14 +93,8 @@ pub(super) async fn get_summary_and_children_local(
 		return Err!(Request(NotFound("Space room not found locally.")));
 	}
 
-	let children_state: Vec<_> = self
-		.get_space_child_events(current_room)
-		.map(Event::into_format)
-		.collect()
-		.await;
-
 	let summary = self
-		.get_room_summary(current_room, children_state, sender)
+		.get_room_summary(current_room, sender)
 		.boxed() // size firewall
 		.await;
 
@@ -113,7 +112,6 @@ pub(super) async fn get_summary_and_children_local(
 pub(super) async fn get_room_summary(
 	&self,
 	room_id: &RoomId,
-	children_state: Vec<Raw<HierarchySpaceChildEvent>>,
 	sender: &Identifier<'_>,
 ) -> Result<Accessibility, Error> {
 	let join_rule = self
@@ -163,6 +161,15 @@ pub(super) async fn get_room_summary(
 
 	let (canonical_alias, name, topic, avatar_url, room_type) =
 		join5(canonical_alias, name, topic, avatar_url, room_type).await;
+
+	let children_state = if room_type == Some(RoomType::Space) {
+		self.get_space_child_events(room_id)
+			.map(Event::into_format)
+			.collect()
+			.await
+	} else {
+		Vec::new()
+	};
 
 	// Two rounds overlay in the layout; one ten-way join holds every read at once.
 	let world_readable = self

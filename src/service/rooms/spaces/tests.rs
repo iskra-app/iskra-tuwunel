@@ -295,6 +295,15 @@ async fn local_cache_hit_returns_cached_summary() -> Result {
 	let mut summary = parent_summary(room.as_str());
 
 	summary.summary.name = Some("sentinel".into());
+	summary
+		.children_state
+		.push(serde_json::from_value(json!({
+			"content": {"via": ["localhost"]},
+			"origin_server_ts": 1,
+			"sender": user,
+			"state_key": "!old-child:localhost",
+			"type": "m.space.child",
+		}))?);
 	transition(services, room, user, MembershipState::Join).await?;
 	services
 		.spaces
@@ -310,6 +319,7 @@ async fn local_cache_hit_returns_cached_summary() -> Result {
 	};
 
 	assert_eq!(cached.summary.name.as_deref(), Some("sentinel"));
+	assert!(cached.children_state.is_empty());
 
 	Ok(())
 }
@@ -355,6 +365,12 @@ async fn install_changed_summary(services: &Services, room: &RoomId, sender: &Us
 	let rules_id = event_id!("$changed-rules:localhost");
 	let child_id = event_id!("$changed-child:localhost");
 	let events = [
+		(
+			StateEventType::RoomCreate,
+			event_id!("$changed-create:localhost"),
+			"",
+			json!({"creator": sender, "type": "m.space"}),
+		),
 		(StateEventType::RoomName, name_id, "", json!({"name": "changed"})),
 		(StateEventType::RoomJoinRules, rules_id, "", json!({"join_rule": "public"})),
 		(

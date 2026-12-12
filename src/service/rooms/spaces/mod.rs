@@ -8,7 +8,7 @@ mod tests;
 use std::{fmt::Debug, sync::Arc};
 
 use async_trait::async_trait;
-use futures::{Stream, StreamExt, TryFutureExt};
+use futures::{FutureExt, Stream, StreamExt, TryFutureExt};
 use ruma::{
 	OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, ServerName, UserId,
 	api::{
@@ -19,7 +19,7 @@ use ruma::{
 		StateEventType,
 		space::child::{HierarchySpaceChildEvent as ChildEvent, SpaceChildEventContent},
 	},
-	room::{JoinRuleSummary, RestrictedSummary},
+	room::{JoinRuleSummary, RestrictedSummary, RoomType},
 	serde::Raw,
 };
 use tuwunel_core::{
@@ -114,7 +114,7 @@ pub async fn get_summary_and_children(
 		.await
 }
 
-/// Simply returns the stripped m.space.child events of a room
+/// Returns child room IDs for the Sliding Sync space filter.
 #[implement(Service)]
 pub fn get_space_children<'a>(
 	&'a self,
@@ -122,7 +122,14 @@ pub fn get_space_children<'a>(
 ) -> impl Stream<Item = OwnedRoomId> + Send + 'a {
 	self.services
 		.state_accessor
-		.room_state_keys(room_id, &StateEventType::SpaceChild)
+		.get_room_type(room_id)
+		.into_stream()
+		.ready_filter(|room_type| matches!(room_type, Ok(RoomType::Space)))
+		.flat_map(move |_| {
+			self.services
+				.state_accessor
+				.room_state_keys(room_id, &StateEventType::SpaceChild)
+		})
 		.ready_and_then(|state_key| OwnedRoomId::parse(state_key.as_str()).map_err(Into::into))
 		.ready_filter_map(Result::ok)
 }

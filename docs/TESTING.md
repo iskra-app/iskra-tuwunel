@@ -8,11 +8,11 @@ The workspace pins MSRV 1.91.1. CI additionally runs stable and nightly. Use the
 cargo +stable test --locked -p tuwunel_matrix --lib
 cargo +stable test --locked --no-default-features -p tuwunel_service --lib rooms::spaces::
 cargo +stable test --locked --no-default-features -p tuwunel \
-  --test hierarchy_depth_first --test hierarchy_cache_authority
+  --test hierarchy_depth_first --test hierarchy_cache_authority --test hierarchy_room_type
 cargo +stable build --locked --profile test --no-default-features -p tuwunel --bin tuwunel
 cargo +nightly fmt --all -- --check
 cargo +stable clippy --locked --profile test --no-default-features -p tuwunel \
-  --test hierarchy_depth_first --test hierarchy_cache_authority
+  --test hierarchy_depth_first --test hierarchy_cache_authority --test hierarchy_room_type
 ```
 
 For the full CI configuration, use the [Bake targets](development/testing/bake.md) and [test vectors](development/testing/matrix.md). The [integration test fixtures](../src/main/tests) start real services. The [acceptance workflows](../.github/workflows/acceptance.yml) exercise external applications. Repeat focused regressions with defaults or all features on Linux before claiming parity across builds.
@@ -74,7 +74,7 @@ Use Bash 4.2 or newer for `docker/complement.sh`. This checkout's isolated Build
 
 ## Inherited baseline
 
-The raw file last changed at `2dd38c063d2f00fbc8c1a0eb499ae64f442fddac` (2026-11-18). The initial fork and upstream shared exactly these bytes. The table counts rows from the file at the [fork point](UPSTREAM.md), including intermediate Go subtest groups.
+The [upstream result file](https://github.com/matrix-construct/tuwunel/blob/1df609fe379e49e688a83806e296a9b2cf472b32/tests/complement/results.jsonl) last changed before the fork at `2dd38c063d2f00fbc8c1a0eb499ae64f442fddac` (2026-11-18). The table counts rows from the file at the [fork point](UPSTREAM.md), including intermediate Go subtest groups.
 
 | Stored Complement records | Rows | Pass | Fail | Skip |
 | --- | ---: | ---: | ---: | ---: |
@@ -82,12 +82,12 @@ The raw file last changed at `2dd38c063d2f00fbc8c1a0eb499ae64f442fddac` (2026-11
 | Records with a slash in the test name | 637 | 535 | 94 | 8 |
 | Total | 867 | 735 | 124 | 8 |
 
-`TestSync` and `TestSync/parallel` each occur with two different outcomes in the file. It omits the Go package field. The [upstream report](development/compliance/complement.md) groups 229 distinct top-level names into 199 passing, 9 partly passing and 21 failing. Neither counting method measures flakiness. The raw stored delta against upstream at the fork point is zero. Counts of flaky and configuration-inapplicable cases are unknown.
+`TestSync` and `TestSync/parallel` each occur with two different outcomes in the file. It omits the Go package field. The [upstream report](https://github.com/matrix-construct/tuwunel/blob/1df609fe379e49e688a83806e296a9b2cf472b32/docs/development/compliance/complement.md) groups 229 distinct top-level names into 199 passing, 9 partly passing and 21 failing. Neither counting method measures flakiness. The raw stored delta against upstream at the fork point is zero. Counts of flaky and configuration-inapplicable cases are unknown.
 
 ```sh
-jq -s 'group_by([(.Test | contains("/")), .Action]) |
-  map({subtest: (.[0].Test | contains("/")), action: .[0].Action, count: length})' \
-  tests/complement/results.jsonl
+git show 1df609fe3:tests/complement/results.jsonl | jq -s \
+  'group_by([(.Test | contains("/")), .Action]) |
+   map({subtest: (.[0].Test | contains("/")), action: .[0].Action, count: length})'
 ```
 
 ### Failure triage
@@ -124,3 +124,11 @@ Complement-crypto has 26 passing top-level records and 24 passing / 5 skipped su
 - **Full fork run.** The standard ARM64 Bake testee (nightly, test profile, all features) built from the patched sources had image ID `sha256:dc301f951efa74110b2cee7444fb195d99cde692002d1a0e484e46e980c84f5f`. With the same tester and gateway, `target/complement-fork-full/results.jsonl` matched both the upstream control and checked-in baseline byte for byte. The counts mask one observable improvement. Upstream's pagination subtest stopped on the first page with unexpected R2 (line 325 of the pinned test). The fork passed the first-page assertion, then returned unexpected R5 on the second page (line 344). R5 also appeared in the whole-graph and redacted-link cases. The suggested-only case still returned an extra link in the root summary.
 
 To reproduce the failing ordering assertion, copy only `src/main/tests/hierarchy_depth_first.rs` into a checkout of the fork point and run the `hierarchy_depth_first` test there. On a static tree of two nested spaces with one child each, the old route returns both sibling spaces before either child. The patched route returns the first space's child immediately after that space, including across a page boundary.
+
+### Child links on ordinary rooms
+
+At `93699143c`, a direct HTTP request for an ordinary room with a valid child event returned two rooms. With the fix, the room remains visible, its `children_state` is empty, and reading the raw state event still returns the link. The [HTTP regression](../src/main/tests/hierarchy_room_type.rs) checks ordinary and custom room types, links from a real space, and the same distinction in Sliding Sync lists. The [federation fixture](../src/main/tests/hierarchy_cache_authority.rs) checks that a peer's non-space summary cannot supply child entries to the cache. Four integration tests and 14 space-service tests passed.
+
+The testee image was `sha256:d351f8492dd8da1739a80ac4647e2edfe34e61a1206848efce7a75c523cd39ee` (ARM64, nightly, test profile, all features). Using the same tester and guest gateway, the [full suite](../tests/complement/results.jsonl) recorded **738 pass / 121 fail / 8 skip**. Of 867 rows, exactly three changed from fail to pass: `TestClientSpacesSummary/query_whole_graph`, `pagination` and `redact_link`. The top-level counts stayed at 200 pass / 30 fail because `suggested_only` still fails. The raw run is in `target/complement-nonspace-full`. Its result file has SHA-256 `8a40eea78280e21df56a4b9f995e97de74df19af47d7e1f1072474873c01999c`.
+
+Separate runs of `^TestClientSpacesSummary$` reproduced one passing subtest before the change and four after it. Their reports are in `target/complement-nonspace-before` and `target/complement-nonspace-after`.

@@ -50,6 +50,13 @@ use self::{fixture::boot, state_cache::membership_update};
 const CERTIFICATE: &str = "../../nix/pkgs/complement/certificate.crt";
 const PRIVATE_KEY: &str = "../../nix/pkgs/complement/private_key.key";
 const TIMEOUT: Duration = Duration::from_secs(20);
+const PEER_OPTIONS: [&str; 5] = [
+	"network.http.allow_invalid_tls_certificates=true",
+	"network.http.ip_range_denylist=[]",
+	"federation.loopback=true",
+	"logging.filter=\"error\"",
+	"logging.global_default=false",
+];
 
 struct Peer {
 	arrived: Arc<Notify>,
@@ -91,14 +98,7 @@ fn hierarchy_rejects_wrong_root_and_prefers_joined_local_state() -> Result {
 	good_listener.set_nonblocking(true)?;
 	failed_listener.set_nonblocking(true)?;
 
-	let options = [
-		"network.http.allow_invalid_tls_certificates=true",
-		"network.http.ip_range_denylist=[]",
-		"federation.loopback=true",
-		"logging.filter=\"error\"",
-	];
-
-	boot("hierarchy-cache-authority", options, async move |services, base| {
+	boot("hierarchy-cache-authority", PEER_OPTIONS, async move |services, base| {
 		// size firewall
 		Box::pin(exercise(Exercise {
 			services,
@@ -111,6 +111,59 @@ fn hierarchy_rejects_wrong_root_and_prefers_joined_local_state() -> Result {
 			failed,
 		}))
 		.await
+	})
+}
+
+#[test]
+fn remote_non_space_summary_has_no_children() -> Result {
+	let listener = TcpListener::bind(("127.0.0.1", 0))?;
+	listener.set_nonblocking(true)?;
+	let via = [server_name(&listener)?];
+
+	boot("hierarchy-remote-non-space", PEER_OPTIONS, async move |services, _| {
+		let room = RoomId::parse("!ordinary:example.org")?;
+		let child = RoomId::parse("!child:example.org")?;
+		let inaccessible = RoomId::parse("!other:example.org")?;
+		let mut response = hierarchy_response_with_sentinels(
+			room.as_str(),
+			"ordinary",
+			child.as_str(),
+			inaccessible.as_str(),
+		);
+		response["room"]["room_type"] = json!(null);
+		response["room"]["children_state"] = json!([{
+			"type": "m.space.child", "state_key": child, "sender": "@user:example.org",
+			"origin_server_ts": 1, "content": {"via": ["example.org"]}
+		}]);
+		let peer = Arc::new(Peer {
+			arrived: Arc::new(Notify::new()),
+			release: None,
+			status: StatusCode::OK,
+			response,
+			hits: AtomicUsize::new(0),
+		});
+		let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+		let stub = spawn(serve_peer(
+			listener,
+			peer,
+			manifest.join(CERTIFICATE),
+			manifest.join(PRIVATE_KEY),
+		));
+		let user = UserId::parse_with_server_name("explorer", services.globals.server_name())?;
+		let sender = Identifier::UserId(&user);
+		let summary = services
+			.spaces
+			.get_summary_and_children(&room, &sender, &via)
+			.await?;
+		stub.abort();
+
+		let Accessibility::Accessible(summary) = summary else {
+			return Err!("remote public room was inaccessible");
+		};
+		assert_eq!(summary.summary.room_id, room);
+		assert!(summary.children_state.is_empty());
+		assert_cache_absent(services, &child).await?;
+		assert_cache_absent(services, &inaccessible).await
 	})
 }
 
@@ -550,6 +603,7 @@ fn hierarchy_response(room_id: &str, name: &str) -> Value {
 	json!({
 		"room": {
 			"room_id": room_id,
+			"room_type": "m.space",
 			"join_rule": "public",
 			"world_readable": true,
 			"guest_can_join": true,

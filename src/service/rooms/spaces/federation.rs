@@ -67,7 +67,12 @@ pub(super) async fn get_summary_and_children_federation<'a>(
 		.await
 		.map(|(_, response)| response);
 
-	let Some(Response { room, children, inaccessible_children }) = response else {
+	let Some(Response {
+		mut room,
+		mut children,
+		mut inaccessible_children,
+	}) = response
+	else {
 		if self
 			.services
 			.state_cache
@@ -92,6 +97,13 @@ pub(super) async fn get_summary_and_children_federation<'a>(
 		return self
 			.get_summary_and_children_local(current_room, sender)
 			.await;
+	}
+
+	// Older peers may attach child state and child summaries to a non-space.
+	if room.summary.room_type != Some(RoomType::Space) {
+		room.children_state.clear();
+		children.clear();
+		inaccessible_children.clear();
 	}
 
 	let accessible = self

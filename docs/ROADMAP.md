@@ -1,11 +1,12 @@
 # Iskra Tuwunel roadmap
 
-The first P1 fix passed its [HTTP regression](../src/main/tests/hierarchy_depth_first.rs) and the first-page assertion in Complement. The next task fixes child links on ordinary rooms. Three assertions on the fork returned the same unexpected room. The [compatibility matrix](COMPATIBILITY.md) gives the evidence for each area. Test names below refer to the [reproduced Complement baseline](TESTING.md) unless marked as local.
+The fork now passes four of five Complement space-hierarchy subtests. The remaining case concerns which child events a room summary returns when the client requests suggested rooms. The [compatibility matrix](COMPATIBILITY.md) gives the evidence for each area. Test names below refer to the [Complement testing record](TESTING.md) unless marked as local.
 
 | Priority | Task | Dependency | Completion criterion |
 | --- | --- | --- | --- |
 | P1 done | Visit nested spaces depth-first in `GET /hierarchy` | Common base and real HTTP fixture | A five-room tree passed on one page and across three pages. A second path to an already visited space exposes its child within `max_depth`. |
-| P1 | Ignore child links declared by ordinary rooms | Focused Complement baseline and [space-child semantics](https://spec.matrix.org/v1.19/client-server-api/#mspacechild) | R2 stays visible, R5 linked only through R2 is absent, and the ordinary room has empty children state. Verify whole-graph, redacted-link and second-page assertions at both revisions. |
+| P1 done | Ignore child links declared by ordinary rooms | [Space-child semantics](https://spec.matrix.org/v1.19/client-server-api/#mspacechild) | R2 stays visible, R5 is absent and R2 has empty child state. The whole-graph, redacted-link and pagination subtests passed. |
+| P1 | Return only suggested child events in a suggested-only hierarchy response | Existing traversal filter and shared summary cache | The root's `children_state` contains only suggested links. Alternating filtered and unfiltered requests preserves the full set in the cache. All five `TestClientSpacesSummary` subtests pass. |
 | P1 | Reject malformed hierarchy continuation tokens | Existing [token parser](../src/service/rooms/spaces/pagination_token.rs) and HTTP fixture | A syntactically invalid `from` yields HTTP 400. A valid continuation resumes the same tree. A first-page request still succeeds. |
 | P0 investigation | Establish current federation state-resolution results | Pinned local two-peer build with raw logs, independent federation review | Reconcile `TestCorruptedAuthChain` and `TestInboundFederationRejectsEventsWithRejectedAuthEvents` against the specific room-version rules. Document the first divergent state or close each as stale/configuration-specific. |
 | P1 | Report departures from the last encrypted shared room | Membership history over a pair of sync tokens, local and remote fixtures | `/keys/changes` reports the departed user in `left` when appropriate. Leaving one of two encrypted shared rooms keeps the user tracked. An empty interval produces no changes. |
@@ -22,4 +23,4 @@ The first P1 fix passed its [HTTP regression](../src/main/tests/hierarchy_depth_
 | P2 | Establish comparable resource measurements | Same hardware, data seed, features and load | Publish RAM, CPU, disk use and p50/p95 sync latency for both revisions under the same concurrent workload. |
 | P3 | Scope a Synapse import | Inventory portable state and licensing, prepare a read-only source fixture | First deliver a dry-run inventory with counts, unsupported data classes and an independently restorable destination. |
 
-After traversal, the next bounded code change is ignoring child links on ordinary rooms. The P0 investigation can proceed independently on matched federation fixtures. An archived failure is a reason to investigate, and its priority changes once the result and impact are known.
+The next hierarchy change targets the remaining suggested-only assertion. The P0 investigation can proceed independently on matched federation fixtures.
