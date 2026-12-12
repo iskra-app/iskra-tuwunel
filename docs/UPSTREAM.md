@@ -65,3 +65,7 @@ The fork propagates a [database initialization error](../src/service/globals/dat
 ### Compact ID values
 
 The upstream [scalar decoder](https://github.com/matrix-construct/tuwunel/blob/14499a865fe8d71a0b245590a7dbfcf42f4d94ed/src/database/de.rs#L37-L48) supports composite records, with an optional trailing separator. The [ID writer](../src/database/ser.rs) emits a single eight-byte big-endian number. The fork uses the existing fallible [fixed-width decoder](../src/core/utils/bytes.rs) for all four forward mappings and for batched event IDs. The [allocator](../src/service/rooms/short/mod.rs) checks writability after a locked miss, before dispatch. There is no new query on the hit path. [Tests](TESTING.md#exact-width-reads-and-read-only-stores) cover malformed values and read-only stores.
+
+## Authorization ancestry
+
+The fork carries Jason Volk's [`9fe99a4ff`](https://github.com/matrix-construct/tuwunel/commit/9fe99a4ff93c00756a26566889536e752faffe47) for [state resolution](TESTING.md#resolving-state-with-an-unreadable-ancestor). The four source and test files match that revision. We checked the Apache-2.0 workspace declaration and [license](https://github.com/matrix-construct/tuwunel/blob/9fe99a4ff93c00756a26566889536e752faffe47/LICENSE) against the fork's license blob. The patch changes no dependencies. The added test notes and compatibility assessment belong to the fork.

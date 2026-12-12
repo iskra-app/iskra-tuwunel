@@ -65,3 +65,7 @@ The ten-event limit and corresponding byte bound based on the [PDU maximum](../s
 ### Identity of stored records
 
 An error reading an allocated number must stop allocation for that identity. Replacing a forward mapping can disconnect existing reverse, state and timeline entries. The [storage regression](TESTING.md#persistent-identifiers) verifies retention and recovery of the original mappings. Keep backups together with their signing identity and media. Never clear the counter or individual mappings to recover startup. The checks cannot detect a missing row that once existed or a wrong value with a valid encoding. They do not reconcile prior inconsistent records.
+
+### Resolving state with local read errors
+
+If a forward or reverse mapping used to reconstruct an authorization chain fails, [state resolution](../src/service/rooms/event_handler/state_at_incoming.rs) must not use a smaller conflict set. The [chain service](../src/service/rooms/auth_chain/mod.rs) distinguishes failures of these lookups from missing event bodies. Its tolerant interface can still serve the readable subset. Incomplete walks must stay out of the cache. A pre-existing cache entry is trusted for the list of numbers it holds. The checks cannot recover IDs already missing from that list. Recheck old cache entries and the gap policy in the independent review before deployment.
