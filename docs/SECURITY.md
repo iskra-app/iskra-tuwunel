@@ -1,0 +1,15 @@
+# Security boundaries
+
+This is the fork's engineering threat model. The inherited [private disclosure policy](../SECURITY.md) describes how to contact the upstream maintainers.
+
+| Boundary and assets | Required behavior | Review evidence |
+| --- | --- | --- |
+| Clients, administrators and appservices | Bind actions to the authenticated user and device. Check appservice namespaces, administrative permissions and UIA on operations that require them. Protect bearer credentials, backups and registration secrets in storage and logs. | [Scheme dispatch](../src/api/router/auth/dispatch.rs), [appservice authentication](../src/api/router/auth/appservice.rs), [UIA](../src/service/uiaa) |
+| Homeserver peers and room state | Validate signatures, room version, event authorization and membership before adopting remote state. A valid request signature identifies the peer, while event authorization governs each state transition. Preserve history visibility on read paths and caches. | [Signed requests](../src/api/router/auth/server.rs), [incoming events](../src/service/rooms/event_handler), [state resolution](../src/matrix/room/state) |
+| Devices, key material and recovery | The homeserver distributes device keys and stores encrypted backup material. Device trust decisions and message decryption belong to clients. Review responses for departed users, revoked devices, cross-user access and concurrent updates. | [Key APIs](../src/api/client/keys), [backup API](../src/api/client/backup), [crypto expectations](../tests/complement-crypto/results.jsonl) |
+| Outbound HTTP, joins, push and media | Constrain destinations, redirects, work queues, retries, response sizes and disk usage. Network policy and timeouts must hold during retries and federation. Treat downloaded media and federation content as untrusted. | [Resolver](../src/service/resolver), [HTTP client](../src/service/client), [media](../src/service/media), [sending](../src/service/sending) |
+| Database, operator and backups | Commit dependent indexes with the authoritative change. Verify restart/retry behavior, access to backup stores and restoration of media. Operators have privileged access to server-held data, metadata and unencrypted rooms. | [Transactions](../src/database/txn.rs), [post-commit effects](../src/service/rooms/obligations), [operator backup guide](backups.md) |
+
+Use existing cryptographic libraries and room-version rules. Keep request bodies, passwords, bearer tokens, private keys and message content out of new diagnostics. Preserve the deployment's telemetry choices. For work on auth, federation, crypto or permissions, record the affected trust boundary, expected rejection, data retained on failure and test coverage. Obtain independent review before production deployment.
+
+The saved Complement results include failures in federation event handling and device-list updates. The JSONL records contain outcomes, so they cannot establish a vulnerability, its cause or its reachability on this revision. Prioritize evidence from controlled fixtures and privately review any security impact. [Test evidence](TESTING.md) · [Roadmap](ROADMAP.md)

@@ -1,0 +1,119 @@
+# Fork testing record
+
+## Build and run
+
+The workspace pins MSRV 1.91.1. CI additionally runs stable and nightly. Use the locked graph and the same feature set on both sides of a comparison. The following focused commands cover the Matrix model and an existing HTTP hierarchy/cache integration fixture. The latter builds the server with a small feature set and creates a fresh RocksDB and loopback listener.
+
+```sh
+cargo +stable test --locked -p tuwunel_matrix --lib
+cargo +stable test --locked --no-default-features -p tuwunel --test hierarchy_cache_authority
+cargo +stable build --locked --profile test --no-default-features -p tuwunel --bin tuwunel
+cargo +nightly fmt --all -- --check
+cargo +stable clippy --locked --profile test --no-default-features -p tuwunel --test hierarchy_cache_authority
+```
+
+For the full CI configuration, use the [Bake targets](development/testing/bake.md) and [test vectors](development/testing/matrix.md). The [integration test fixtures](../src/main/tests) start real services. The [acceptance workflows](../.github/workflows/acceptance.yml) exercise external applications. Repeat focused regressions with defaults or all features on Linux before claiming parity across builds.
+
+## Complement
+
+Use the repository's [local runner](development/testing/complement.md), with Linux Docker, Bash 4.2+, Buildx, Git, sha1sum and zstd. The host Docker socket is used to launch isolated homeservers. The [tester Dockerfile](../docker/Dockerfile.complement) pins matrix-construct/complement at `306d9d22fefd6f9d1d86a8c04544908379d1dc7c`. This is Tuwunel's fork of [matrix-org/complement](https://github.com/matrix-org/complement). Save the Docker image IDs and the server Git SHA when comparing results. Debian testing and nightly are rolling inputs.
+
+```sh
+# Once per test Docker daemon
+docker buildx create --name owo --driver docker-container \
+  --driver-opt default-load=true \
+  --buildkitd-flags '--allow-insecure-entitlement network.host' --bootstrap
+
+# The default vector is x86_64. On native ARM64 Linux set these for build AND run.
+# export rust_target=aarch64-unknown-linux-gnu sys_target=aarch64-v8-linux-gnu
+CI=true docker/bake.sh complement-tester complement-testee
+
+# Keep filtered runs separate from the checked-in full-suite expectation.
+mkdir -p target/complement-spaces
+complement_results_dir=target/complement-spaces complement_baseline_gate=0 \
+  docker/complement.sh '^TestClientSpacesSummary$'
+
+# Full run on the same pair of images
+mkdir -p target/complement-full
+complement_results_dir=target/complement-full complement_baseline_gate=0 docker/complement.sh
+git diff --no-index -- tests/complement/results.jsonl target/complement-full/results.jsonl
+```
+
+A different result produces a nonzero diff. Inspect the first failed assertion in `logs.jsonl`, the peer assignment, build tags, enabled features and server logs. Run the same case at the common base before assigning the change to this fork. Repeat with the same build before classifying a result as flaky. A Go skip, a test excluded by the runner's pattern and an architectural non-applicability decision have different meanings. [Runner defaults](../docker/complement.sh) · [Mixed-server procedure](development/testing/complement.md#interoperability-runs-heterogeneous-homeservers)
+
+### Published upstream control
+
+The [optional Bake file](../docker/complement-upstream.hcl) puts the released upstream binary into the repository's Complement environment. It pins the manifest digest to the image whose OCI revision matches the fork point. The tester, test definitions and temporary homeserver configuration are shared with the source build. The release executable can have different features and optimization from a locally compiled test binary.
+
+```sh
+# Run after building complement-tester. Select the same system vector.
+# ARM64: export sys_targets='["aarch64-v8-linux-gnu"]' sys_target=aarch64-v8-linux-gnu
+docker_dir="$PWD/docker" docker buildx bake --builder owo --allow=network.host \
+  -f docker/bake.hcl -f docker/complement-upstream.hcl complement-upstream
+cargo_profile=release rust_toolchain=published rust_target=native feat_set=upstream \
+  complement_baseline_gate=0 complement_results_dir=target/complement-upstream-spaces \
+  bash docker/complement.sh '^TestClientSpacesSummary$'
+```
+
+On macOS this run used a separate Colima profile with a Linux ARM64 Docker daemon, Buildx 0.39.1 and Homebrew Bash for the outer runner. Start the profile before running the build and test commands above. On this host the active Docker context belongs to a different project.
+
+```sh
+colima start --profile iskra-tuwunel --cpu 4 --memory 6 --disk 24 --activate=false
+export DOCKER_HOST="unix://$HOME/.colima/iskra-tuwunel/docker.sock"
+export sys_target=aarch64-v8-linux-gnu rust_target=aarch64-unknown-linux-gnu
+export sys_targets='["aarch64-v8-linux-gnu"]'
+# The tester listens on the VM. Give the homeservers its docker0 gateway.
+export COMPLEMENT_HOSTNAME_RUNNING_COMPLEMENT="$(docker network inspect bridge \
+  --format '{{(index .IPAM.Config 0).Gateway}}')"
+```
+
+Use Bash 4.2 or newer for `docker/complement.sh`. This checkout's isolated Buildx configuration is under `target/complement-docker`. Set `DOCKER_CONFIG="$PWD/target/complement-docker"` to reuse its builder. It sets `cliPluginsExtraDirs` to Homebrew's `lib/docker/cli-plugins` directory. Pass the same callback address to both runs. In this VM `host.docker.internal` resolved to the Mac at `192.168.5.2`, while the tester listened inside the Linux guest. Selecting `172.17.0.1` made the room-v12 federation fixture pass. Update the checked-in expectation only when deliberately accepting a new full baseline.
+
+## Inherited baseline
+
+The raw file last changed at `2dd38c063d2f00fbc8c1a0eb499ae64f442fddac` (2026-11-18). The initial fork and upstream shared exactly these bytes. The table counts rows from the file at the [fork point](UPSTREAM.md), including intermediate Go subtest groups.
+
+| Stored Complement records | Rows | Pass | Fail | Skip |
+| --- | ---: | ---: | ---: | ---: |
+| Top-level records | 230 | 200 | 30 | 0 |
+| Records with a slash in the test name | 637 | 535 | 94 | 8 |
+| Total | 867 | 735 | 124 | 8 |
+
+`TestSync` and `TestSync/parallel` each occur with two different outcomes in the file. It omits the Go package field. The [upstream report](development/compliance/complement.md) groups 229 distinct top-level names into 199 passing, 9 partly passing and 21 failing. Neither counting method measures flakiness. The raw stored delta against upstream at the fork point is zero. Counts of flaky and configuration-inapplicable cases are unknown.
+
+```sh
+jq -s 'group_by([(.Test | contains("/")), .Action]) |
+  map({subtest: (.[0].Test | contains("/")), action: .[0].Action, count: length})' \
+  tests/complement/results.jsonl
+```
+
+### Failure triage
+
+The corrected local run reproduced all 30 failed top-level records and their nested outcomes. The index gives the first observable mismatch or failed prerequisite for each group. A timeout alone leaves its underlying cause open. Assertion locations refer to the [pinned Complement source](https://github.com/matrix-construct/complement/tree/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests).
+
+| Failed top-level names (omit the `Test` prefix) | Initial assessment and next evidence |
+| --- | --- |
+| ClientSpacesSummary | Non-space child links, suggested-only child state and page contents diverge. See the four focused results below. |
+| PartialStateJoin | Upstream fetches full state during join. Many partial-state fixtures fail during setup at the same join helper. Assess their downstream expectations once the partial-state precondition is met. [MSC inventory](development/compliance/msc.md) |
+| MSC4242JoinLeaveRejoinPublicRoom, MSC4242JoinPublicRoomWithRejectedStateDAGEvents, MSC4242RejectionCascadesOnRejoin, MSC4242RejoinMergesOldAndNewStateDAGBranches | Join rejects the experimental state-DAG room version. |
+| MSC3389RedactionPreservesPlainRelation, MSC3389RedactionPreservesRelation, MSC3757OwnedState | Room creation rejects the proposal-specific versions. The inventory identifies MSC4354 as the successor to MSC3757. |
+| ThreadSubscriptions, MSC4308ThreadSubscriptionsSlidingSync | The unstable subscription request returns HTTP 404. Creating a subscription is also a prerequisite for the Sliding Sync cases. |
+| ThreadedReceipts | The expected sync update times out in the thread-notification fixture. Trace the receipt and notification projections separately. |
+| DeviceListUpdates, DeviceListsUpdateOverFederationOnRoomJoin | The local and remote last-room departures time out waiting for the sync update. The federation join case times out waiting for the device-list notification at the peer. |
+| MSC4429ProfileUpdates | Several fixtures cannot set their status field (`M_BAD_JSON`). The initial-sync fixture times out waiting for the requested fields. Verify proposal revisions and field shape. |
+| ArchivedRoomsHistory, MessagesOverFederation | The archived initial sync returns unexpected state. Federated backfill returns zero of the twenty expected matching events. |
+| FilterMessagesByRelType, EventRelationships, FederatedEventRelationships | The filtered page contains an unrelated message. Both experimental MSC2836 relationship requests return HTTP 404. |
+| CorruptedAuthChain, InboundFederationRejectsEventsWithRejectedAuthEvents, OutboundFederationEventSizeGetMissingEvents, OutboundFederationIgnoresMissingEventWithBadJSONForRoomVersion6 | The first fixture hits a missing event during transaction processing. The other three time out waiting for a peer or sync observation. Which state transition caused each failure and its security impact remain unverified. |
+| MembersLocal, RemotePresence, Sync | The expected presence updates do not arrive within the sync window. Check producer, audience, delivery and configuration for local and federated membership. |
+| MembershipOnEvents | Returned events omit expected unsigned membership information across the tested membership transitions. |
+| Registration, UnknownEndpoints | Registration returns a different UIA status at `apidoc_register_test.go:312`. Review the flow and configuration. The unsupported method on key query returns HTTP 404 where the suite expects 405. |
+
+Complement-crypto has 26 passing top-level records and 24 passing / 5 skipped subtest records. The separate Complemau file has 29 passing / 5 failing top-level records and 61 passing / 2 failing subtest records. Keep these distinct from the main suite. [Crypto](../tests/complement-crypto/results.jsonl) · [Complemau](../tests/complement/complemau/results.jsonl)
+
+
+## Measurements on 2026-12-13
+
+- **Native build.** Apple Silicon, rustc 1.98.1. The locked Matrix library suite ran 269 passing tests with 2 ignored. A local no-default-features server built in the test profile and reported version 2.1.0.
+- **Upstream control.** The published ARM64 binary carried OCI revision `1df609fe379e49e688a83806e296a9b2cf472b32`. The tester image ID was `sha256:5e2432ca14f917aae7331b154bd6436bff509dfa7c5a032f1209eb194d0a608f` and the testee image ID was `sha256:19b7510c09309f49664c5b7c49d42ffecf1d0f5d3fba22eec11dca2d0468c487`. One of five `TestClientSpacesSummary` subtests passed (`max_depth`), four failed and none were skipped. This matches the stored group. The failed parent accounts for the fifth failure row in the runner summary.
+- **Focused failures.** The whole-graph and redacted-link responses contained R5, reached through ordinary room R2. The pagination assertion encountered an unexpected room on a limited page. In the suggested-only response the root carried a non-suggested child link in `children_state`. The independent traversal defect has its own acceptance criterion in the [roadmap](ROADMAP.md). [Pinned test source](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/room_hierarchy_test.go)
+- **Full upstream control.** The guest gateway restored 22 passing top-level tests on the same pair of images. With the default callback the result was 178 pass / 52 fail at top level. With the guest gateway it was **200 pass / 30 fail** at top level and **535 pass / 94 fail / 8 skip** among nested records. All 867 output rows matched the stored suite byte for byte (SHA-256 `070dbef5da7d34da07843000c1afa3b4a465f0094ed41ac6e752f58f5a789dc3`). Reproduce with the published-control command above, omit its test filter and set `complement_results_dir=target/complement-upstream-routed`. The matching `results.jsonl`, assertion log and runtime archive are in that directory. The earlier unrouted run is in `target/complement-upstream-full`.

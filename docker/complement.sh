@@ -73,6 +73,9 @@ fi
 if test -n "${complement_tests:-}"; then
 	envs="$envs -e complement_tests=$complement_tests"
 fi
+if test -n "${COMPLEMENT_HOSTNAME_RUNNING_COMPLEMENT:-}"; then
+	envs="$envs -e COMPLEMENT_HOSTNAME_RUNNING_COMPLEMENT"
+fi
 
 # Interop runs assign a different homeserver image to one or more homeservers
 # so federation is exercised between heterogeneous implementations (Synapse vs

@@ -1,0 +1,24 @@
+# Upstream tracking
+
+On 2026-12-13, before the first fork changes, local `main`, `origin/main` and freshly fetched `upstream/main` all resolved to **`1df609fe379e49e688a83806e296a9b2cf472b32`**. The merge base was that commit and the left/right counts were `0 0`. Use this immutable revision when reproducing the initial audit. [Upstream commit](https://github.com/matrix-construct/tuwunel/commit/1df609fe379e49e688a83806e296a9b2cf472b32) · [Iskra fork](https://github.com/iskra-app/iskra-tuwunel)
+
+## Compare a checkout
+
+```sh
+# Once per clone, if the remote does not already exist
+git remote add upstream https://github.com/matrix-construct/tuwunel.git
+git fetch --no-tags upstream main
+git merge-base HEAD upstream/main
+git rev-list --left-right --count HEAD...upstream/main
+git log --left-right --cherry-pick --oneline HEAD...upstream/main
+```
+
+The left count belongs to the local checkout. The right count belongs to upstream. Check both commits when recording new measurements. Bring upstream into a topic branch, resolve conflicts in the owning subsystem and run the affected tests before integrating. The fork uses `origin` for its own history.
+
+## Fork differences
+
+| Category | Difference | Portability |
+| --- | --- | --- |
+| `infrastructure` | Fork guidance, audit, roadmap, pinned upstream test image and optional tester callback address | The published-image control and callback override work with the existing Complement harness. Upstream's book and stored test expectations are the reference at the common base. |
+
+Use `fork-specific` for deliberate Iskra behavior and `experimental` for opt-in proposals. A candidate for upstream can be reviewed or cherry-picked independently. Upstream submission is a separate maintainer decision.
