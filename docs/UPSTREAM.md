@@ -87,3 +87,7 @@ The [seven commits following `14499a865`](https://github.com/matrix-construct/tu
 - [`17825df66`](https://github.com/matrix-construct/tuwunel/commit/17825df667e3ac374ba07af73e72043ed6c5b908) and [`9c6bc456e`](https://github.com/matrix-construct/tuwunel/commit/9c6bc456eecbf7c621a641f8656b2bd94f7aba93) serialize fallback claims against uploads and commit a sync mark with each claim that changes the keys.
 
 The [key service](../src/service/users/keys.rs) keeps the fork's device-list notification on join. The storage format and the sorting of previously uploaded keys stay unchanged.
+
+### Keeping the fallback used
+
+Jason Volk's [`f6209c332`](https://github.com/matrix-construct/tuwunel/commit/f6209c3329de31d54386841a488e6f7b6334b4df) compares an incoming fallback with the latest stored key for that algorithm. We verified the same Apache-2.0 workspace and license blob. The MSC2732 row already had a score of 100 at the earlier merge base. We applied the upstream description and kept the [client retry results](TESTING.md#retrying-an-uploaded-fallback-key) separate from that score.

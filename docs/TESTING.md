@@ -710,3 +710,17 @@ TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 nice -n 10 cargo +stable t
 ```
 
 The [service tests](../src/service/users/tests/one_time_keys/mod.rs) hold a device lock across a second upload or claim. They also check the upload window, order of distinct requests, used flags and changes to sync positions. On macOS all 60 tests matched by the users filter passed with the [seven upstream commits](UPSTREAM.md#one-time-key-ordering-and-synchronization) applied to `a3d63c31f`. Nightly workspace formatting passed.
+
+### Retrying an uploaded fallback key
+
+When a client repeats a successful upload, a [served fallback](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/storage/databases/main/end_to_end_keys.py#L920-L951) should remain used. Synapse compares the stored key with a canonical encoding. Here the [HTTP extractor](../src/api/router/args.rs) canonicalizes the input first. The [key service](../src/service/users/keys.rs) compares the key ID and the JSON text at its own boundary. A direct service caller supplying differently serialized bytes can still replace the record.
+
+The [native fixture](../src/main/tests/key_upload_retries.rs) submits duplicate uploads concurrently, drains the pool and repeats the fallback claim. Then it retries the used fallback upload twice, once with whitespace, and finally rotates the key. It checks classic sync, the Sliding Sync E2EE extension and the persisted change mark. The [standalone peer](../tests/complement/key_pool_test.go) has local and remote clients in the same encrypted room. It uploads IDs `z` then `a` in separate requests, expects them in upload order and checks both first use and rotation of the fallback. Both fixtures use synthetic public records. A real Olm session requires separate crypto testing.
+
+```sh
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1 nice -n 10 cargo +stable test --locked \
+  --no-default-features -p tuwunel --config 'profile.test.package.tuwunel_service.debug=0' \
+  --config 'profile.test.package.tuwunel_api_client.debug=0' --jobs 1 --test key_upload_retries
+```
+
+Use [the standalone peer command](#state-across-a-history-gap) with `key_pool_test.go` and `^TestIskraFederatedKeyPool$`. On `c0ed14614` both fixtures caught a used key reappearing in `device_unused_fallback_key_types` at the identical upload. The independent peer's earlier assertions about key order and first use passed. The native retry failed again at `0a2c85ec8`. With [the retry fix](UPSTREAM.md#keeping-the-fallback-used), the native HTTP test and all 60 users service tests passed on macOS.

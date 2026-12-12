@@ -1,0 +1,136 @@
+#![cfg(test)]
+
+//! Observe key counts and fallback usage as two clients see them. The
+//! fixture sends synthetic public keys and does not establish an Olm session.
+
+use futures::future::try_join;
+use serde_json::json;
+use tuwunel_core::Result;
+use tuwunel_service::Services;
+
+use self::{
+	client::{Client, field, register},
+	fixture::boot,
+};
+
+#[expect(
+	dead_code,
+	reason = "The key endpoints need only part of the client harness."
+)]
+mod client;
+mod fixture;
+#[path = "client/get.rs"]
+mod get;
+mod sliding_sync;
+
+const OWNER: &str = "key-upload-retries-owner-test-token";
+const PEER: &str = "key-upload-retries-claimant-test-token";
+const ALGORITHM: &str = "signed_curve25519";
+const OPTIONS: [&str; 2] = ["database.pool.max_workers=32", "logging.enable=false"];
+
+#[test]
+fn key_upload_retries_keep_the_pool_and_usage_in_sync() -> Result {
+	boot("key-upload-retries", OPTIONS, exercise)
+}
+
+async fn exercise(services: &Services, base: &str) -> Result {
+	let user = register(services, "keyowner", OWNER).await?;
+	register(services, "keypeer", PEER).await?;
+	let owner = Client { services, base, token: OWNER };
+	let peer = Client { services, base, token: PEER };
+	let identity = owner.get("account/whoami").await?;
+	let device = field(&identity, "device_id")?;
+	let user_id = user.as_str();
+	let request = json!({"one_time_keys": {user_id: {device: ALGORITHM}}});
+	let claim = || peer.post("keys/claim", &request);
+	let otk = json!({"signed_curve25519:single": {
+		"key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "signatures": {},
+	}});
+	let fallback = json!({"signed_curve25519:first": {
+		"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE", "signatures": {}, "fallback": true,
+	}});
+	let upload = json!({"one_time_keys": otk, "fallback_keys": fallback});
+	let retry = json!({"fallback_keys": fallback});
+
+	let send = || owner.post("keys/upload", &upload);
+	let (first, second) = try_join(send(), send()).await?;
+	for response in [first, second] {
+		assert_eq!(response["one_time_key_counts"][ALGORITHM], 1, "duplicate upload");
+	}
+	assert_keys(&owner, 1, true, "concurrent upload").await?;
+
+	let result = claim().await?;
+	assert_eq!(result["one_time_keys"][user_id][device], otk);
+	assert_keys(&owner, 0, true, "one-time claim").await?;
+
+	let result = claim().await?;
+	assert_eq!(result["one_time_keys"][user_id][device], fallback);
+	assert_keys(&owner, 0, false, "first fallback claim").await?;
+
+	// Retrying a claim may reuse the fallback. Retrying its upload must
+	// not make a client believe that the fallback is still unused.
+	let mark = services
+		.users
+		.last_one_time_keys_update(&user)
+		.await;
+	let repeated = claim().await?;
+	assert_eq!(repeated["one_time_keys"][user_id][device], fallback);
+	let after_claim = services
+		.users
+		.last_one_time_keys_update(&user)
+		.await;
+	owner.post("keys/upload", &retry).await?;
+	assert_keys(&owner, 0, false, "identical upload retry").await?;
+	assert_eq!(after_claim, mark, "repeated fallback claim");
+	// Whitespace on the wire must not rotate a previously used key.
+	services
+		.client
+		.clients
+		.default
+		.post(owner.url("keys/upload"))
+		.bearer_auth(owner.token)
+		.header("content-type", "application/json")
+		.body(serde_json::to_string_pretty(&retry)?)
+		.send()
+		.await?
+		.error_for_status()?;
+	assert_keys(&owner, 0, false, "pretty-printed retry").await?;
+	assert_eq!(
+		services
+			.users
+			.last_one_time_keys_update(&user)
+			.await,
+		mark,
+		"upload retry"
+	);
+
+	let replacement = json!({"signed_curve25519:second": {
+		"key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI", "signatures": {}, "fallback": true,
+	}});
+	owner
+		.post("keys/upload", &json!({"fallback_keys": replacement}))
+		.await?;
+	assert_keys(&owner, 0, true, "replacement").await?;
+	let replaced = claim().await?;
+	assert_eq!(replaced["one_time_keys"][user_id][device], replacement);
+	assert_keys(&owner, 0, false, "replacement claim").await?;
+	Ok(())
+}
+
+async fn assert_keys(owner: &Client<'_>, count: u64, unused: bool, phase: &str) -> Result {
+	let classic = owner.get("sync?timeout=0").await?;
+	let body = json!({"extensions": {"e2ee": {"enabled": true}}});
+	let sliding = owner.sliding_sync(None, 0, &body).await?;
+	let expected = if unused { json!([ALGORITHM]) } else { json!([]) };
+	for (source, keys) in [("classic", &classic), ("sliding", &sliding["extensions"]["e2ee"])] {
+		assert_eq!(
+			keys["device_one_time_keys_count"][ALGORITHM], count,
+			"{phase} / {source} pool"
+		);
+		assert_eq!(
+			keys["device_unused_fallback_key_types"], expected,
+			"{phase} / {source} usage"
+		);
+	}
+	Ok(())
+}
