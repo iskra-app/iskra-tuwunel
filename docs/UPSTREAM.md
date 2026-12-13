@@ -69,3 +69,5 @@ The upstream [scalar decoder](https://github.com/matrix-construct/tuwunel/blob/1
 ## Authorization ancestry
 
 The fork carries Jason Volk's [`9fe99a4ff`](https://github.com/matrix-construct/tuwunel/commit/9fe99a4ff93c00756a26566889536e752faffe47) for [state resolution](TESTING.md#resolving-state-with-an-unreadable-ancestor). The four source and test files match that revision. We checked the Apache-2.0 workspace declaration and [license](https://github.com/matrix-construct/tuwunel/blob/9fe99a4ff93c00756a26566889536e752faffe47/LICENSE) against the fork's license blob. The patch changes no dependencies. The added test notes and compatibility assessment belong to the fork.
+
+For a read-only database, Jason Volk's [`d0724f232`](https://github.com/matrix-construct/tuwunel/commit/d0724f2321546eb5a0970750647b12f1c20dfd25) prevents an insert when an uncached chain has been calculated. The license and workspace declaration match the previous change. The fork adds a [writable, read-only and writable sequence](../src/service/rooms/auth_chain/tests.rs) to verify both the returned chain and when the cache is populated.

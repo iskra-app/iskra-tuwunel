@@ -617,3 +617,9 @@ All three tests passed on macOS with the same fixture inputs after the fix. The 
 With just the new upstream tests on `3f4a13fa4`, [the v11 fork](../src/service/rooms/event_handler/state_at_incoming/tests.rs) succeeded after omitting a local ancestor with a three-byte forward mapping. The [chain fixture](../src/main/tests/auth_chain_distinct.rs) also detected a skipped ancestor on a cache hit when the reverse row became unreadable. Run the [native commands](#persistent-identifiers) with the service filter `rooms::event_handler::state_at_incoming::` and the target `--test auth_chain_distinct`. This is a different failure from the [remote v10 test](#inbound-federation-and-rejected-events), which stops at delivery.
 
 With the upstream change both tests passed on macOS. The fork test reports the chain error before state resolution. The integration case covers both cache paths, a forward read error and preservation of the readable subset for the tolerant caller. The combined selection of 41 service tests, including all 29 [earlier checks](#persistent-identifiers), passed with the additional `rooms::event_handler::state_at_incoming::` filter.
+
+### Authorization cache on a read-only store
+
+The [three-phase fixture](../src/service/rooms/auth_chain/tests.rs) creates a chain, flushes it and closes the process. A second process reopens the store read-only and computes the chain on a cache miss. The final process opens for writing and verifies a cache miss before reading the same result and observing a cache hit. Use the [service command](#persistent-identifiers) with `rooms::auth_chain::`.
+
+At `3f4a13fa4` the second process tried to write its derived answer and panicked. With the upstream [cache guard](UPSTREAM.md#authorization-ancestry) all three phases passed on macOS. The test only uses existing IDs. [Unallocated numbers](#exact-width-reads-and-read-only-stores) have their own regression.
