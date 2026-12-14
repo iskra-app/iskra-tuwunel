@@ -1,7 +1,9 @@
 #![cfg(test)]
 
 use serde_json::{Value, json};
-use tuwunel_core::{Result, err};
+use tuwunel_core::{
+	Result, err, ruma::api::federation::space::get_hierarchy::v1::Request as HierarchyRequest,
+};
 use tuwunel_service::Services;
 
 use self::{
@@ -10,14 +12,68 @@ use self::{
 };
 
 mod client;
+#[expect(dead_code)] // Only signed hierarchy requests use the federation fixture.
+mod federation;
 mod fixture;
 
 #[path = "client/put.rs"]
 mod put;
 
+const OPTIONS: [&str; 1] = ["logging.global_default=false"];
+
 #[test]
 fn nested_spaces_are_visited_depth_first_across_pages() -> Result {
-	boot("hierarchy-depth-first", [], exercise)
+	boot("hierarchy-depth-first", OPTIONS, exercise)
+}
+
+#[test]
+fn federation_filters_child_state_and_room_lists_together() -> Result {
+	boot("hierarchy-suggested", OPTIONS, async |services, base| {
+		let token = "hierarchy-federation-explorer-token";
+		register(services, "explorer", token).await?;
+		let client = Client { services, base, token };
+		let space = json!({"preset": "public_chat", "creation_content": {"type": "m.space"}});
+		let root = client.create_room(&space).await?;
+		let public = json!({"preset": "public_chat"});
+		let suggested = client.create_room(&public).await?;
+		let ordinary = client.create_room(&public).await?;
+		let private = client.create_room(&json!({})).await?;
+		let via = services.globals.server_name();
+		for (child, link) in [
+			(&suggested, json!({"via": [via], "suggested": true})),
+			(&ordinary, json!({"via": [via], "suggested": false})),
+			(&private, json!({"via": [via]})),
+		] {
+			client
+				.put(&format!("rooms/{root}/state/m.space.child/{child}"), &link)
+				.await?;
+		}
+
+		for suggested_only in [true, false] {
+			let request = HierarchyRequest { room_id: root.clone(), suggested_only };
+			let (status, body) = federation::send(services, base, request).await?;
+			assert_eq!(status, 200);
+			let response: Value = serde_json::from_str(&body)?;
+			let state = response["room"]["children_state"]
+				.as_array()
+				.ok_or_else(|| err!("missing federated child state"))?;
+			let children = response["children"]
+				.as_array()
+				.ok_or_else(|| err!("missing federated children"))?;
+			if suggested_only {
+				assert_eq!(state.len(), 1);
+				assert_eq!(state[0]["state_key"], suggested.as_str());
+				assert_eq!(children.len(), 1);
+				assert_eq!(children[0]["room_id"], suggested.as_str());
+				assert_eq!(response["inaccessible_children"], json!([]));
+			} else {
+				assert_eq!(state.len(), 3);
+				assert_eq!(children.len(), 2);
+				assert_eq!(response["inaccessible_children"], json!([private]));
+			}
+		}
+		Ok(())
+	})
 }
 
 async fn exercise(services: &Services, base: &str) -> Result {
@@ -72,16 +128,56 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	bounded.sort_unstable();
 	expected.sort_unstable();
 	assert_eq!(bounded, expected);
+
+	// Child state is still returned at the depth limit. Filtering a cached
+	// summary must leave both links available to the next unrestricted read.
+	let nested = hierarchy(&client, &format!("{tree}&max_depth=1"), 10, None).await?;
+	for (parent, leaf) in [(&left, &left_leaf), (&right, &right_leaf)] {
+		let room = nested["rooms"]
+			.as_array()
+			.and_then(|rooms| {
+				rooms
+					.iter()
+					.find(|room| room["room_id"] == parent.as_str())
+			})
+			.ok_or_else(|| err!("missing nested space"))?;
+		let children = room["children_state"]
+			.as_array()
+			.ok_or_else(|| err!("missing child state"))?;
+		assert_eq!(children.len(), 1);
+		assert_eq!(children[0]["state_key"], leaf.as_str());
+	}
+
+	let branch = client.client_url("v1/", &format!("rooms/{left}/hierarchy"));
+	for suggested in [true, false, true] {
+		let url = format!("{branch}?max_depth=0&suggested_only={suggested}");
+		let response = hierarchy(&client, &url, 10, None).await?;
+		let children = response["rooms"][0]["children_state"]
+			.as_array()
+			.ok_or_else(|| err!("missing root child state"))?;
+		assert_eq!(children.len(), if suggested { 1 } else { 2 });
+		assert!(
+			children
+				.iter()
+				.any(|child| child["state_key"] == left_leaf.as_str())
+		);
+		assert_eq!(
+			children
+				.iter()
+				.any(|child| child["state_key"] == right.as_str()),
+			!suggested
+		);
+	}
 	Ok(())
 }
 
-async fn page(
+async fn hierarchy(
 	client: &Client<'_>,
 	url: &str,
 	limit: u32,
 	from: Option<&str>,
-) -> Result<(Vec<String>, Option<String>)> {
-	let response: Value = client
+) -> Result<Value> {
+	Ok(client
 		.services
 		.client
 		.clients
@@ -94,7 +190,16 @@ async fn page(
 		.await?
 		.error_for_status()?
 		.json()
-		.await?;
+		.await?)
+}
+
+async fn page(
+	client: &Client<'_>,
+	url: &str,
+	limit: u32,
+	from: Option<&str>,
+) -> Result<(Vec<String>, Option<String>)> {
+	let response = hierarchy(client, url, limit, from).await?;
 	let rooms = response["rooms"]
 		.as_array()
 		.ok_or_else(|| err!("missing rooms"))?;

@@ -132,3 +132,15 @@ At `93699143c`, a direct HTTP request for an ordinary room with a valid child ev
 The testee image was `sha256:d351f8492dd8da1739a80ac4647e2edfe34e61a1206848efce7a75c523cd39ee` (ARM64, nightly, test profile, all features). Using the same tester and guest gateway, the [full suite](../tests/complement/results.jsonl) recorded **738 pass / 121 fail / 8 skip**. Of 867 rows, exactly three changed from fail to pass: `TestClientSpacesSummary/query_whole_graph`, `pagination` and `redact_link`. The top-level counts stayed at 200 pass / 30 fail because `suggested_only` still fails. The raw run is in `target/complement-nonspace-full`. Its result file has SHA-256 `8a40eea78280e21df56a4b9f995e97de74df19af47d7e1f1072474873c01999c`.
 
 Separate runs of `^TestClientSpacesSummary$` reproduced one passing subtest before the change and four after it. Their reports are in `target/complement-nonspace-before` and `target/complement-nonspace-after`.
+
+## Measurements on 2026-12-14
+
+### Suggested child links
+
+At `883908f77`, the [HTTP fixture](../src/main/tests/hierarchy_depth_first.rs) found two links in a nested space where the request asked for the one suggested link. Traversal already skipped the other link. The [client](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv1roomsroomidhierarchy) and [federation](https://spec.matrix.org/v1.19/server-server-api/#get_matrixfederationv1hierarchyroomid) handlers now filter the owned summary before selecting children. This also covers rooms at the depth limit. The cache and outbound federation requests still use full summaries.
+
+Run the three native hierarchy targets and the space service tests above. The client fixture alternates filtered, unrestricted and filtered requests at depth zero. The signed federation fixture checks the root state, accessible children and inaccessible IDs with public and private rooms. The service test checks that a missing or false flag excludes the link and that a retained event keeps its raw JSON.
+
+The separate `^TestClientSpacesSummary$` run in `target/complement-suggested-focused` passed all five subtests and the parent. The earlier run in `target/complement-nonspace-after` failed the suggested-only assertion.
+
+All five HTTP tests and 14 service tests passed on the locked no-default-features build. The ARM64 Bake testee (nightly, test profile, all features) had image ID `sha256:e34b972bb120fb4a280cb487b63dfc424662065d20783a9cdbd804a0927be5ef`. With the same tester and guest gateway, the [full run](../tests/complement/results.jsonl) recorded **740 pass / 119 fail / 8 skip**. This includes 201 pass / 29 fail at top level and 539 pass / 90 fail / 8 skip among nested records. Only `TestClientSpacesSummary/suggested_only` and its parent changed, both from fail to pass. The local artifacts are in `target/complement-suggested-full`. The SHA-256 of `results.jsonl` is `28ae9e33d4cca1687790c3f31b74eb21388db4c5ff0e9f67e57f4cc9e2d18e87`.

@@ -29,7 +29,7 @@ use tuwunel_service::{
 		short::ShortRoomId,
 		spaces::{
 			Accessibility, Identifier, PaginationToken, get_parent_children_via,
-			is_summary_serializable, summary_to_chunk,
+			is_summary_serializable, retain_suggested_children, summary_to_chunk,
 		},
 	},
 };
@@ -53,7 +53,7 @@ pub struct HierarchyArgs<'a> {
 	/// Maximum depth to traverse below the root room.
 	pub max_depth: usize,
 
-	/// Whether traversal follows only suggested child links.
+	/// Whether to include only suggested links in child state and traversal.
 	pub suggested_only: bool,
 
 	/// Short room IDs omitted from the returned page.
@@ -150,7 +150,7 @@ pub async fn get_client_hierarchy(
 
 	// Fetch the root room up front so we can return precise errors for
 	// inaccessibility rather than silently dropping it.
-	let root_summary = match services
+	let mut root_summary = match services
 		.spaces
 		.get_summary_and_children(room_id, &sender, &root_via)
 		.await
@@ -168,7 +168,7 @@ pub async fn get_client_hierarchy(
 	// The root was fetched above and is the first room in the response.
 	let visited = BTreeMap::from([(room_id.to_owned(), 0)]);
 	let mut pending = Vec::new();
-	push_children(&mut pending, &root_summary, 0, &visited, &args);
+	prepare_children(&mut pending, &mut root_summary, 0, &visited, &args);
 
 	// Short IDs of rooms already returned on previous pages; skip them in output
 	// but still traverse their children to preserve depth-first order.
@@ -203,14 +203,14 @@ pub async fn get_client_hierarchy(
 
 					Some((None, (pending, visited)))
 				},
-				| Ok(Accessibility::Accessible(s)) => {
+				| Ok(Accessibility::Accessible(mut s)) => {
 					// An unbounded admin walk can expand each room fully on its first visit.
 					let visit_depth = if max_depth == usize::MAX { 0 } else { depth };
 					let first_visit = visited
 						.insert(current_room, visit_depth)
 						.is_none();
 
-					push_children(&mut pending, &s, depth, &visited, &args);
+					prepare_children(&mut pending, &mut s, depth, &visited, &args);
 
 					Some((first_visit.then_some(s), (pending, visited)))
 				},
@@ -281,20 +281,25 @@ pub async fn get_client_hierarchy(
 	Ok(get_hierarchy::v1::Response { rooms, next_batch })
 }
 
-fn push_children(
+fn prepare_children(
 	pending: &mut Vec<(OwnedRoomId, Via, usize)>,
-	parent: &SpaceHierarchyParentSummary,
+	parent: &mut SpaceHierarchyParentSummary,
 	depth: usize,
 	visited: &BTreeMap<OwnedRoomId, usize>,
 	args: &HierarchyArgs<'_>,
 ) {
+	// Even a room at max_depth carries child state in the response.
+	if args.suggested_only {
+		retain_suggested_children(parent);
+	}
+
 	if depth >= args.max_depth {
 		return;
 	}
 
 	let child_depth = depth.saturating_add(1);
 	// Popping the stack must yield children in the order supplied by the summary.
-	for (child, via) in get_parent_children_via(parent, args.suggested_only).rev() {
+	for (child, via) in get_parent_children_via(parent).rev() {
 		if visited
 			.get(&child)
 			.is_none_or(|&seen| child_depth < seen)

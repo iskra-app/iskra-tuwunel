@@ -19,7 +19,10 @@ use tokio::{sync::Notify, task_local, time::timeout};
 use tuwunel_core::{Err, Result, config::Figment, err, utils::time::now};
 use tuwunel_database::Json;
 
-use super::{Accessibility, Identifier, PaginationToken, get_parent_children_via};
+use super::{
+	Accessibility, Identifier, PaginationToken, get_parent_children_via,
+	retain_suggested_children,
+};
 use crate::{
 	Services,
 	rooms::spaces::{
@@ -596,7 +599,7 @@ fn parent_summary(room_id: &str) -> SpaceHierarchyParentSummary {
 
 #[test]
 fn get_summary_children() {
-	let summary: SpaceHierarchyParentSummary = SpaceHierarchyParentSummary {
+	let mut summary = SpaceHierarchyParentSummary {
 		summary: RoomSummary::new(
 			owned_room_id!("!root:example.org"),
 			JoinRuleSummary::Public,
@@ -653,7 +656,7 @@ fn get_summary_children() {
 	};
 
 	assert_eq!(
-		get_parent_children_via(&summary, false)
+		get_parent_children_via(&summary)
 			.map(|(k, v)| (k, v.collect::<Vec<_>>()))
 			.collect::<Vec<_>>(),
 		vec![
@@ -662,8 +665,12 @@ fn get_summary_children() {
 			(owned_room_id!("!baz:example.org"), vec![owned_server_name!("example.org")])
 		]
 	);
+	let suggested = summary.children_state[1].json().get().to_owned();
+	retain_suggested_children(&mut summary);
+	assert_eq!(summary.children_state.len(), 1);
+	assert_eq!(summary.children_state[0].json().get(), suggested);
 	assert_eq!(
-		get_parent_children_via(&summary, true)
+		get_parent_children_via(&summary)
 			.map(|(k, v)| (k, v.collect::<Vec<_>>()))
 			.collect::<Vec<_>>(),
 		vec![(owned_room_id!("!bar:example.org"), vec![owned_server_name!("example.org")])]

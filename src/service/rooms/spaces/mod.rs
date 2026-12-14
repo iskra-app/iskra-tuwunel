@@ -248,20 +248,26 @@ async fn is_accessible_child(
 	}
 }
 
-/// Returns the children of a SpaceHierarchyParentSummary, making use of the
-/// children_state field
+/// Filter the request's own summary after cache lookup. Keep the original raw
+/// events in order so traversal and the returned child state agree.
+pub fn retain_suggested_children(parent: &mut ParentSummary) {
+	parent.children_state.retain(|event| {
+		event
+			.deserialize()
+			.is_ok_and(|child| child.content.suggested)
+	});
+}
+
+/// Returns the child links in the order of the response's child state.
 pub fn get_parent_children_via(
 	parent: &ParentSummary,
-	suggested_only: bool,
 ) -> impl DoubleEndedIterator<Item = (OwnedRoomId, impl Iterator<Item = OwnedServerName>)> + '_ {
 	parent
 		.children_state
 		.iter()
 		.map(Raw::deserialize)
 		.filter_map(Result::ok)
-		.filter_map(move |ChildEvent { state_key, content, .. }: _| {
-			(content.suggested || !suggested_only).then_some((state_key, content.via.into_iter()))
-		})
+		.map(|ChildEvent { state_key, content, .. }| (state_key, content.via.into_iter()))
 }
 
 /// Here because cannot implement `From` across ruma-federation-api and
