@@ -117,7 +117,8 @@ The corrected local run reproduced all 30 failed top-level records and their nes
 | MSC4429ProfileUpdates | Several fixtures cannot set their status field (`M_BAD_JSON`). The initial-sync fixture times out waiting for the requested fields. Verify proposal revisions and field shape. |
 | ArchivedRoomsHistory, MessagesOverFederation | The archived initial sync returns unexpected state. Federated backfill returns zero of the twenty expected matching events. |
 | FilterMessagesByRelType, EventRelationships, FederatedEventRelationships | The filtered page contains an unrelated message. Both experimental MSC2836 relationship requests return HTTP 404. |
-| CorruptedAuthChain, InboundFederationRejectsEventsWithRejectedAuthEvents, OutboundFederationEventSizeGetMissingEvents, OutboundFederationIgnoresMissingEventWithBadJSONForRoomVersion6 | The first fixture hits a missing event during transaction processing. The other three time out waiting for a peer or sync observation. Which state transition caused each failure and its security impact remain unverified. |
+| CorruptedAuthChain, InboundFederationRejectsEventsWithRejectedAuthEvents | [Focused federation results](#inbound-federation-and-rejected-events) show an early per-event error in v10 and a missing timeline successor in v12. |
+| OutboundFederationEventSizeGetMissingEvents, OutboundFederationIgnoresMissingEventWithBadJSONForRoomVersion6 | The fixtures time out waiting for a peer or sync observation. The first divergent state remains unverified. |
 | MembersLocal, RemotePresence, Sync | The expected presence updates do not arrive within the sync window. Check producer, audience, delivery and configuration for local and federated membership. |
 | MembershipOnEvents | Returned events omit expected unsigned membership information across the tested membership transitions. |
 | Registration, UnknownEndpoints | Registration returns a different UIA status at `apidoc_register_test.go:312`. Review the flow and configuration. The unsupported method on key query returns HTTP 404 where the suite expects 405. |
@@ -167,3 +168,54 @@ The [pinned Ruma request](https://github.com/matrix-construct/ruma/blob/bfffcf75
 Validation is syntactic. Synapse stores a pagination session. This fork keeps its existing stateless format, so it cannot establish that the server issued an otherwise valid token for this requester and root. The traversal checks visibility on each request. The separate [admin handler](../src/api/admin/rooms/hierarchy.rs) still treats a parse error as a first-page request.
 
 The locked no-default-features build passed all six HTTP tests, 14 service tests and Clippy on the HTTP targets. Nightly rustfmt passed. All three tests in `hierarchy_depth_first` passed again on fresh databases. The ARM64 Bake testee (nightly, test profile, all features) had image ID `sha256:6fd0b6c5f524b47ab94afdb603f65f89efe91ce128488a0eea643337d7297a8f`. Using the same tester and gateway, `target/complement-cursor-full/results.jsonl` matched the suggested-only run and the checked-in expectation byte for byte. Against the upstream control, four hierarchy subtests and the parent changed from fail to pass. All other outcomes stayed the same.
+
+### Inbound federation and rejected events
+
+On 2026-12-14, the two unmodified tests failed on both the published upstream control (`1df609fe3`) and the fork (`731fa9dbb`). Each fixture uses one homeserver and a Complement peer. The ARM64 tester, gateway, release control and all-features debug image are the ones recorded above. The fork's full run and focused run agree. Release and debug logs have different levels of detail.
+
+| Fixture | First divergence on the fork | Additional client read on both builds |
+| --- | --- | --- |
+| [TestCorruptedAuthChain](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/federation_room_get_missing_events_test.go#L649-L929), room v10 | The transaction returns HTTP 200 with a per-event `M_NOT_FOUND`. The test stops at line 900 before its state check. | The current membership event ID still equals the initial join ID. The display name remains empty. |
+| [TestInboundFederationRejectsEventsWithRejectedAuthEvents](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/federation_room_event_auth_test.go#L30-L262), room v12 | The second rejected predecessor has no local state. The peer reports unexpected history and state requests. The following regular message never arrives within the five-second sync window. | Client event lookup returns HTTP 404 for the outlier and both messages that name it in their auth events. |
+
+**v10.** The [incoming handler](../src/service/rooms/event_handler/handle_incoming_pdu.rs) checks the pushed event's authorization dependencies before walking previous events. In the debug log the [auth fetch](../src/service/rooms/event_handler/fetch_auth.rs) reaches membership event E, then D, C and B. B is unavailable. The [stored dependency check](../src/service/rooms/event_handler/handle_outlier_pdu.rs) fails for C, D and E in turn. The handler returns early, before the fixture's expected missing-history and state requests. [Matrix v10](https://spec.matrix.org/v1.19/rooms/v10/#authorization-rules) requires authorization checks. The [transaction response](https://spec.matrix.org/v1.19/server-server-api/#put_matrixfederationv1sendtxnid) permits a per-PDU error within HTTP 200, which the [route](../src/api/federation/send.rs) reports. The result establishes a difference in the test's expected processing path. The original state-resolution scenario remains untested on this path.
+
+**v12.** The power-level change fails authorization. The [outlier check](../src/service/rooms/event_handler/handle_outlier_pdu.rs) returns before saving that event. A subsequent dependency lookup requests it again and receives 404. The outlier and both messages that depend on it then fail with missing evidence. [Room v12](https://spec.matrix.org/v1.19/rooms/v12/#authorization-rules) implies the create event from the room ID and disallows rejected auth entries.
+
+The later regular message references the second message through `prev_events`. It passes the initial auth check and is retained as an outlier. Its predecessor has no [state snapshot](../src/service/rooms/event_handler/state_at_incoming.rs), the [local walk](../src/service/rooms/event_handler/state_local_build.rs) reports an absent ancestor and the peer returns 404 for the [fallback](../src/service/rooms/event_handler/upgrade_outlier_pdu.rs). Timeline admission stops before positional authorization.
+
+The [Matrix rejection rule](https://spec.matrix.org/v1.19/server-server-api/#rejection) allows independently authorized successors to reference rejected predecessors. A rejected state change must leave prior state intact. [Synapse](https://github.com/element-hq/synapse/blob/4d589545f7c2128c8f62b3dab1080f00e8d2f8b6/synapse/storage/databases/main/events.py#L4054) associates a rejected event with its preceding state. The open question here is how to recover verified predecessor state while keeping *unavailable* evidence distinct from a definitive denial. The client observations cover only these fixtures and this point in time. They establish neither restart behavior nor general safety.
+
+#### Reproduction
+
+Use the [Colima settings](#published-upstream-control) above, including the callback address. Run with Bash 4.2 or newer. Keep the two unmodified reports separate from the extra reads.
+
+```sh
+cases='^(TestCorruptedAuthChain|TestInboundFederationRejectsEventsWithRejectedAuthEvents)$'
+complement_baseline_gate=0 complement_results_dir=target/complement-fed-731fa9dbb \
+  bash docker/complement.sh "$cases"
+cargo_profile=release rust_toolchain=published rust_target=native feat_set=upstream \
+  complement_baseline_gate=0 complement_results_dir=target/complement-fed-upstream \
+  bash docker/complement.sh "$cases"
+```
+
+The [observer](../tests/complement/observe-federation.sh) runs inside a disposable tester on a dedicated local Docker daemon. It checks both source hashes and uses a Go build overlay to add deferred client reads before teardown. It leaves the original assertions, test sources and CI expectations intact. Both diagnostic runs exited 1, as the original failures remain. Check for four observations as well as both test results. A missing observation is inconclusive.
+
+```sh
+suffix="debian--testing-slim--$sys_target"
+tester="complement-tester--$suffix"
+fork="complement-testee--test--nightly--$rust_target--all--$suffix"
+control="complement-testee--release--published--native--upstream--$suffix"
+observer_status=0
+for image in "$fork" "$control"; do
+  echo "$image"
+  docker run --pull=never --rm -i --network=host \
+    -v /var/run/docker.sock:/var/run/docker.sock \
+    -e COMPLEMENT_HOSTNAME_RUNNING_COMPLEMENT -e COMPLEMENT_TESTEE_CAP_ADD=SYS_NICE \
+    -e COMPLEMENT_RUN_ID="readback${RANDOM}" -e COMPLEMENT_BASE_IMAGE="$image" \
+    --entrypoint=/bin/bash "$tester" -s < tests/complement/observe-federation.sh || observer_status=$?
+done
+test "$observer_status" -eq 0
+```
+
+The [native checks](#native-federation-checks) passed all three integration targets, including the 20 local state cases, and 83 event-handler tests. They exercise related invariants independently of the two failed Complement cases.
