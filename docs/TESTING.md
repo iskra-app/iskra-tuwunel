@@ -17,6 +17,17 @@ cargo +stable clippy --locked --profile test --no-default-features -p tuwunel \
 
 For the full CI configuration, use the [Bake targets](development/testing/bake.md) and [test vectors](development/testing/matrix.md). The [integration test fixtures](../src/main/tests) start real services. The [acceptance workflows](../.github/workflows/acceptance.yml) exercise external applications. Repeat focused regressions with defaults or all features on Linux before claiming parity across builds.
 
+### Native federation checks
+
+```sh
+cargo +stable test --locked --no-default-features -p tuwunel \
+  --test auth_chain_distinct --test federation_room_event_binding --test state_local_build
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 \
+  cargo +stable test --locked --no-default-features -p tuwunel_service --lib rooms::event_handler::
+```
+
+On Apple Silicon at `731fa9dbb`, the [local state fixture](../src/main/tests/state_local_build.rs) stopped twice with OS error 35 during the `corrupt-chain-cache` case, once in the group and once alone. Setting only `TUWUNEL_DB_POOL_MAX_WORKERS=64` let all 20 cases complete. The fixture now sets that cap on each test server. It boots a fresh server for each case in the same process. No deployment defaults changed.
+
 ## Complement
 
 Use the repository's [local runner](development/testing/complement.md), with Linux Docker, Bash 4.2+, Buildx, Git, sha1sum and zstd. The host Docker socket is used to launch isolated homeservers. The [tester Dockerfile](../docker/Dockerfile.complement) pins matrix-construct/complement at `306d9d22fefd6f9d1d86a8c04544908379d1dc7c`. This is Tuwunel's fork of [matrix-org/complement](https://github.com/matrix-org/complement). Save the Docker image IDs and the server Git SHA when comparing results. Debian testing and nightly are rolling inputs.

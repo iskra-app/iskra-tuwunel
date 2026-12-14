@@ -146,6 +146,8 @@ fn run_case(case: Case) -> Result {
 		.with_database_path(&db_path)
 		.with_loopback_listener(port)
 		.with_option("listening=true")
+		// Twenty boots share one process and its thread budget.
+		.with_option("database.pool.max_workers=64")
 		.with_option("logging.enable=false")
 		.with_option(resolve_locally);
 
