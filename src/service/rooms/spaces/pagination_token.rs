@@ -4,15 +4,13 @@ use std::{
 };
 
 use ruma::UInt;
-use tuwunel_core::{Err, Error, Result};
+use tuwunel_core::{Error, Result, err, itertools::Itertools};
 
 use crate::rooms::short::ShortRoomId;
 
-// TODO: perhaps use some better form of token rather than just room count
 #[derive(Debug, Eq, PartialEq)]
 pub struct PaginationToken {
-	/// Path down the hierarchy of the room to start the response at,
-	/// excluding the root space.
+	/// Rooms already returned on earlier pages, including the root.
 	pub short_room_ids: Vec<ShortRoomId>,
 	pub limit: UInt,
 	pub max_depth: UInt,
@@ -23,38 +21,27 @@ impl FromStr for PaginationToken {
 	type Err = Error;
 
 	fn from_str(value: &str) -> Result<Self> {
-		let mut values = value.split('_');
-		let mut pag_tok = || {
-			let short_room_ids = values
-				.next()?
-				.split(',')
-				.filter_map(|room_s| u64::from_str(room_s).ok())
-				.collect();
-
-			let limit = UInt::from_str(values.next()?).ok()?;
-			let max_depth = UInt::from_str(values.next()?).ok()?;
-			let slice = values.next()?;
-			let suggested_only = if values.next().is_none() {
-				if slice == "true" {
-					true
-				} else if slice == "false" {
-					false
-				} else {
-					None?
-				}
-			} else {
-				None?
-			};
+		let parse = || {
+			let (rooms, limit, max_depth, suggested_only) = value.split('_').collect_tuple()?;
+			let limit = UInt::from_str(limit).ok()?;
+			if u64::from(limit) == 0 {
+				return None;
+			}
 
 			Some(Self {
-				short_room_ids,
+				// Dropping a malformed ID would silently repeat rooms on later pages.
+				short_room_ids: rooms
+					.split(',')
+					.map(ShortRoomId::from_str)
+					.try_collect()
+					.ok()?,
 				limit,
-				max_depth,
-				suggested_only,
+				max_depth: max_depth.parse().ok()?,
+				suggested_only: suggested_only.parse().ok()?,
 			})
 		};
 
-		pag_tok().map_or(Err!(Request(InvalidParam("invalid token"))), Ok)
+		parse().ok_or_else(|| err!(Request(InvalidParam("Invalid hierarchy pagination token."))))
 	}
 }
 

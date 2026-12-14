@@ -10,6 +10,7 @@ use futures::{
 	future::ready,
 	stream::{once, unfold},
 };
+use http::Uri;
 use ruma::{
 	OwnedRoomId, OwnedServerName, RoomId, UInt, UserId,
 	api::{client::space::get_hierarchy, federation::space::SpaceHierarchyParentSummary},
@@ -33,6 +34,7 @@ use tuwunel_service::{
 		},
 	},
 };
+use url::form_urlencoded;
 
 use crate::Ruma;
 
@@ -70,6 +72,7 @@ pub struct HierarchyArgs<'a> {
 /// of a given space.
 pub(crate) async fn get_hierarchy_route(
 	State(services): State<crate::State>,
+	uri: Uri,
 	body: Ruma<get_hierarchy::v1::Request>,
 ) -> Result<get_hierarchy::v1::Response> {
 	let limit = body
@@ -77,17 +80,31 @@ pub(crate) async fn get_hierarchy_route(
 		.unwrap_or_else(|| UInt::from(10_u32))
 		.min(UInt::from(100_u32));
 
+	if u64::from(limit) == 0 {
+		return Err!(Request(InvalidParam("Hierarchy limit must be positive.")));
+	}
+
 	let max_depth = body
 		.max_depth
 		.unwrap_or_else(|| UInt::from(3_u32))
 		.min(UInt::from(10_u32));
 
+	// Ruma's compat-empty-string-null maps an explicit `from=` to None.
+	// Only an omitted cursor should start a fresh traversal.
+	if body.from.is_none()
+		&& let Some(query) = uri.query()
+		&& form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "from")
+	{
+		return Err!(Request(InvalidParam("Hierarchy pagination token cannot be empty.")));
+	}
+
 	let key = body
 		.from
-		.as_ref()
-		.and_then(|s| PaginationToken::from_str(s).ok());
+		.as_deref()
+		.map(PaginationToken::from_str)
+		.transpose()?;
 
-	// Should prevent unexpected behaviour in (bad) clients
+	// Page size may change, but the tree being traversed must stay the same.
 	if let Some(ref token) = key
 		&& (token.suggested_only != body.suggested_only || token.max_depth != max_depth)
 	{

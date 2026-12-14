@@ -1,5 +1,6 @@
 #![cfg(test)]
 
+use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use tuwunel_core::{
 	Result, err, ruma::api::federation::space::get_hierarchy::v1::Request as HierarchyRequest,
@@ -7,7 +8,7 @@ use tuwunel_core::{
 use tuwunel_service::Services;
 
 use self::{
-	client::{Client, field, register},
+	client::{Client, accepted, field, register},
 	fixture::boot,
 };
 
@@ -24,6 +25,52 @@ const OPTIONS: [&str; 1] = ["logging.global_default=false"];
 #[test]
 fn nested_spaces_are_visited_depth_first_across_pages() -> Result {
 	boot("hierarchy-depth-first", OPTIONS, exercise)
+}
+
+#[test]
+fn hierarchy_rejects_invalid_pagination_parameters() -> Result {
+	boot("hierarchy-pagination", OPTIONS, async |services, base| {
+		let token = "hierarchy-pagination-explorer-token";
+		register(services, "explorer", token).await?;
+		let client = Client { services, base, token };
+		let root = client
+			.create_room(&json!({"creation_content": {"type": "m.space"}}))
+			.await?;
+		let child = client.create_room(&json!({})).await?;
+		let link = json!({"via": [services.globals.server_name()]});
+		client
+			.put(&format!("rooms/{root}/state/m.space.child/{child}"), &link)
+			.await?;
+
+		let url = client.client_url("v1/", &format!("rooms/{root}/hierarchy"));
+		let (first, next) = page(&client, &url, 1, None).await?;
+		assert_eq!(first, [root.as_str()]);
+		let next = next.ok_or_else(|| err!("missing hierarchy continuation"))?;
+		let mixed = format!("bad,{next}");
+		for (query, limit, from) in [
+			("", 1, Some("bad")),
+			("", 1, Some("")),
+			("?fr%6Fm=", 1, None),
+			("", 1, Some(mixed.as_str())),
+			("", 1, Some("_1_3_false")),
+			("", 0, None),
+			("?suggested_only=true", 1, Some(next.as_str())),
+			("?max_depth=1", 1, Some(next.as_str())),
+		] {
+			let response = request(&client, &format!("{url}{query}"), limit, from)
+				.send()
+				.await?;
+			assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query} {limit} {from:?}");
+			let body: Value = response.json().await?;
+			assert_eq!(body["errcode"], "M_INVALID_PARAM");
+		}
+
+		// A continuation may change the page size.
+		let (second, end) = page(&client, &url, 2, Some(&next)).await?;
+		assert_eq!(second, [child.as_str()]);
+		assert!(end.is_none());
+		Ok(())
+	})
 }
 
 #[test]
@@ -171,13 +218,8 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	Ok(())
 }
 
-async fn hierarchy(
-	client: &Client<'_>,
-	url: &str,
-	limit: u32,
-	from: Option<&str>,
-) -> Result<Value> {
-	Ok(client
+fn request(client: &Client<'_>, url: &str, limit: u32, from: Option<&str>) -> RequestBuilder {
+	client
 		.services
 		.client
 		.clients
@@ -186,11 +228,15 @@ async fn hierarchy(
 		.bearer_auth(client.token)
 		.query(&[("limit", limit)])
 		.query(&[("from", from)])
-		.send()
-		.await?
-		.error_for_status()?
-		.json()
-		.await?)
+}
+
+async fn hierarchy(
+	client: &Client<'_>,
+	url: &str,
+	limit: u32,
+	from: Option<&str>,
+) -> Result<Value> {
+	accepted(request(client, url, limit, from).send().await?).await
 }
 
 async fn page(

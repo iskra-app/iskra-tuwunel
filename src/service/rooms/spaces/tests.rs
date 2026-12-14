@@ -688,6 +688,13 @@ fn invalid_pagination_tokens() {
 	token_is_err("11_4_true_");
 	token_is_err("___");
 	token_is_err("__false");
+	token_is_err("_1_3_false");
+	token_is_err("bad_1_3_false");
+	token_is_err("1,bad,2_1_3_false");
+	token_is_err("1,,2_1_3_false");
+	token_is_err("1,_1_3_false");
+	token_is_err("18446744073709551616_1_3_false");
+	token_is_err("1_0_3_false");
 }
 
 #[test]
