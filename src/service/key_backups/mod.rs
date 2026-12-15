@@ -32,8 +32,8 @@ type VersionKey<'a> = (&'a UserId, &'a str);
 
 /// Stores and mutates versioned room key backups.
 ///
-/// Mutations take a per-user lock so concurrent update paths cannot interleave. Read operations
-/// stream directly from the versioned database prefixes.
+/// Mutations and multi-key reads take a per-user lock. A single-key lookup
+/// can observe an already committed row while a larger upload is pending.
 pub struct Service {
 	db: Data,
 	mutex: MutexMap<OwnedUserId, ()>,
@@ -294,11 +294,12 @@ async fn add_key(
 ) -> Result {
 	// Keep the existing key unless the incoming one is preferable per MSC1219.
 	let replace = match self
-		.get_session(user_id, version, room_id, session_id)
+		.read_session(user_id, version, room_id, session_id)
 		.await
 	{
 		| Ok(old_key) => is_better_key(&old_key, key_data)?,
-		| Err(_) => true,
+		| Err(e) if e.is_missing() => true,
+		| Err(e) => return Err(e),
 	};
 
 	if !replace {
@@ -403,22 +404,24 @@ pub async fn get_etag(&self, user_id: &UserId, version: &str) -> Result<u64> {
 
 /// Loads every session key in a backup version, grouped by room.
 ///
-/// Session identifiers map to their raw key backup data within each room. Unreadable rows are
-/// omitted from the result.
+/// Only an existing version with no keys returns an empty map. A read
+/// error must not turn a partial recovery into a successful response.
 #[implement(Service)]
 pub async fn get_all(
 	&self,
 	user_id: &UserId,
 	version: &str,
-) -> BTreeMap<OwnedRoomId, RoomKeyBackup> {
+) -> Result<BTreeMap<OwnedRoomId, RoomKeyBackup>> {
+	let _backup_lock = self.mutex.lock(user_id).await;
+	self.check_backup_exists(user_id, version).await?;
+
 	let default = || RoomKeyBackup { sessions: BTreeMap::new() };
 	let prefix = (user_id, version, Interfix);
 
 	self.db
 		.backupkeyid_backup
 		.stream_prefix(&prefix)
-		.ignore_err()
-		.ready_fold(BTreeMap::new(), |mut rooms, row: StoredKeyVal<'_>| {
+		.ready_try_fold(BTreeMap::new(), |mut rooms, row: StoredKeyVal<'_>| {
 			let ((_, _, room_id, session_id), key_backup_data) = row;
 
 			rooms
@@ -427,32 +430,34 @@ pub async fn get_all(
 				.sessions
 				.insert(session_id.into(), key_backup_data);
 
-			rooms
+			Ok(rooms)
 		})
 		.await
 }
 
 /// Loads every backed-up session key for one room.
 ///
-/// The returned map is keyed by session ID and retains each value as raw key backup data.
-/// Unreadable rows are omitted.
+/// The returned map is keyed by session ID. An unreadable row fails the
+/// request for this room without affecting reads of other rooms.
 #[implement(Service)]
 pub async fn get_room(
 	&self,
 	user_id: &UserId,
 	version: &str,
 	room_id: &RoomId,
-) -> BTreeMap<String, Raw<KeyBackupData>> {
+) -> Result<BTreeMap<String, Raw<KeyBackupData>>> {
+	let _backup_lock = self.mutex.lock(user_id).await;
+	self.check_backup_exists(user_id, version).await?;
+
 	let prefix = (user_id, version, room_id, Interfix);
 
 	self.db
 		.backupkeyid_backup
 		.stream_prefix(&prefix)
-		.ignore_err()
-		.map(|((.., session_id), key_backup_data): StoredRoomKeyVal<'_>| {
+		.map_ok(|((.., session_id), key_backup_data): StoredRoomKeyVal<'_>| {
 			(session_id.to_owned(), key_backup_data)
 		})
-		.collect()
+		.try_collect()
 		.await
 }
 
@@ -462,6 +467,20 @@ pub async fn get_room(
 /// without eagerly deserializing the key data.
 #[implement(Service)]
 pub async fn get_session(
+	&self,
+	user_id: &UserId,
+	version: &str,
+	room_id: &RoomId,
+	session_id: &str,
+) -> Result<Raw<KeyBackupData>> {
+	self.check_backup_exists(user_id, version).await?;
+	self.read_session(user_id, version, room_id, session_id)
+		.await
+}
+
+// Uploads have already checked the version once under the user's lock.
+#[implement(Service)]
+async fn read_session(
 	&self,
 	user_id: &UserId,
 	version: &str,

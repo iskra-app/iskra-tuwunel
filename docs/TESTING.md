@@ -895,3 +895,13 @@ TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1 nice -
 ```
 
 With only the new test on the `14e980e20` server, six metadata reads returned 404 instead of 500. Both GET forms failed on each of the three invalid encodings. With [the upstream fix](UPSTREAM.md#backup-version-errors) all three targets passed on macOS, including the storage fault, version replacement and deletion tests.
+
+### Complete backup reads and preserved sessions
+
+Matrix distinguishes a [whole backup](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv3room_keyskeys) or [a room](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv3room_keyskeysroomid) with no keys (200 with an empty map) from a version that does not exist (404). [Synapse](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/handlers/e2e_room_keys.py#L62-L106) checks the user's version before returning sessions. The [replacement rules](https://spec.matrix.org/v1.19/client-server-api/#server-side-key-backups) require a comparison with an existing key. A failed read cannot establish that the slot is empty.
+
+The [session fixture](../src/main/tests/backup_sessions.rs) creates two rooms' worth of synthetic records, damages one row and attempts a replacement. Whole-backup, affected room and single-session requests must fail with 500 and no request panics. The other room remains readable. No replacement, count or etag change may occur at the damaged slot. A different user querying the same version and an owner whose metadata vanished must both see 404 on all three read paths. On the `f565f3c80` server the replacement returned 200 and changed the row and etag. The two aggregate reads panicked in a debug build. Five of six missing-version checks returned 200, including the owner's orphaned session. The unrelated account only received empty maps.
+
+The [concurrency test](../src/main/tests/backup_put_race.rs) pauses an upload after its first committed session. That session is immediately readable. Room and backup reads now wait and see both keys. A different user can write during the pause. The original cases for a cancelled write and an earlier valid key followed by an invalid one remain in force.
+
+The [metadata regression command](#missing-backup-versions-and-storage-errors) plus `--test backup_sessions` passed all four HTTP targets on macOS with the session read fix.

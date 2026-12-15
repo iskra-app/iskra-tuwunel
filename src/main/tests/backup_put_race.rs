@@ -135,6 +135,21 @@ async fn put_first_create_waits(services: &Services) -> Result {
 
 	assert_ciphertext(services, &user_id, &version, &room, "first", "put-first-a").await?;
 
+	// A single committed session is already visible. Aggregate reads
+	// should wait for the remaining sessions from this upload.
+	let all = pending_once(
+		services.key_backups.get_all(&user_id, &version),
+		"whole backup returned during PUT",
+	)
+	.await;
+	let one = pending_once(
+		services
+			.key_backups
+			.get_room(&user_id, &version, &room),
+		"room backup returned during PUT",
+	)
+	.await;
+
 	let create = services
 		.key_backups
 		.create_backup(&user_id, &next_algorithm);
@@ -185,13 +200,18 @@ async fn put_first_create_waits(services: &Services) -> Result {
 		.send(())
 		.expect("PUT release receiver disappeared");
 
-	let (upload_result, create_result) =
-		watch(join(upload, create), "PUT and waiting create did not finish").await;
+	let (upload_result, create_result, all, one) = watch(
+		join4(upload, create, all, one),
+		"PUT and waiting reads and create did not finish",
+	)
+	.await;
 
 	let (count, _) = upload_result?;
 	let next = create_result?;
 
 	assert_eq!(count, 2, "PUT returned the wrong key count");
+	assert_eq!(all?[&room].sessions.len(), 2, "partial whole backup");
+	assert_eq!(one?.len(), 2, "partial room backup");
 	assert_eq!(
 		services
 			.key_backups
