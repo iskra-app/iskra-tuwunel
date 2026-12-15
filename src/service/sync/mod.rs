@@ -19,7 +19,7 @@ use ruma::{
 	profile::ProfileFieldName,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{Mutex as TokioMutex, watch::Receiver};
 use tuwunel_core::{
 	Result, at, debug, err, implement, is_equal_to,
 	smallvec::SmallVec,
@@ -66,6 +66,11 @@ pub struct Connection {
 	pub extensions: request::Extensions,
 	pub subscriptions: Subscriptions,
 	pub rooms: Rooms,
+
+	/// Position and live watch on this user's departure index. A resumed
+	/// connection without a matching watch reads the index on its first pass.
+	#[serde(skip)]
+	pub departure_watch: Option<(u64, Receiver<()>)>,
 
 	/// Position of the response that last carried the syncing user's whole
 	/// profile in the MSC4262 profiles extension.

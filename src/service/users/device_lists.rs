@@ -1,4 +1,4 @@
-//! Membership changes for a client recovering device lists between syncs.
+//! Membership changes for live sync and device list recovery.
 
 use std::collections::HashSet;
 
@@ -14,6 +14,94 @@ use tuwunel_core::{
 use tuwunel_matrix::{Event, pdu::PduCount};
 
 use crate::rooms::short::ShortStateHash;
+
+/// A client leaving a room stops seeing changes from all of its former
+/// peers. Consult the state at the client's position, never a later roster.
+#[implement(super::Service)]
+pub async fn departed_room_devices(
+	&self,
+	user: &UserId,
+	room: &RoomId,
+	from: u64,
+	to: u64,
+) -> Option<HashSet<OwnedUserId>> {
+	if from == 0 || from >= to {
+		return None;
+	}
+
+	let count = self
+		.services
+		.state_cache
+		.get_left_count(room, user)
+		.await
+		.ok()?;
+	if count <= from || count > to {
+		return None;
+	}
+
+	let before = self.tracked_room_at(user, room, from).await?;
+	Some(
+		self.previous_device_users(user, room, before, None)
+			.await,
+	)
+}
+
+/// A leave or ban in a joined room can also replace a pending invitation.
+/// Only a peer joined at the previous position was being tracked.
+#[implement(super::Service)]
+pub async fn tracked_departures(
+	&self,
+	user: &UserId,
+	room: &RoomId,
+	from: u64,
+	candidates: HashSet<OwnedUserId>,
+) -> HashSet<OwnedUserId> {
+	if candidates.is_empty() || from == 0 {
+		return HashSet::new();
+	}
+
+	let Some(before) = self.tracked_room_at(user, room, from).await else {
+		return HashSet::new();
+	};
+
+	candidates
+		.into_iter()
+		.filter(|id| id != user)
+		.stream()
+		.broad_filter_map(async |id: OwnedUserId| {
+			self.services
+				.state_accessor
+				.user_was_joined(before, &id)
+				.await
+				.then_some(id)
+		})
+		.collect()
+		.await
+}
+
+#[implement(super::Service)]
+async fn tracked_room_at(
+	&self,
+	user: &UserId,
+	room: &RoomId,
+	from: u64,
+) -> Option<ShortStateHash> {
+	if self.services.metadata.is_disabled(room).await
+		|| self.services.metadata.is_banned(room).await
+	{
+		return None;
+	}
+
+	let before = self
+		.services
+		.timeline
+		.shortstatehash_after(room, PduCount::Normal(from))
+		.await
+		.ok()?;
+	self.encrypted_member_at(user, room, before)
+		.await
+		.then_some(before)
+}
 
 /// Users who shared an encrypted room at `from` and no longer share one at
 /// `to`. A later request for an older interval must use that interval's end

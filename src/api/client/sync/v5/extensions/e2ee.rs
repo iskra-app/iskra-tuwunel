@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use futures::{
 	FutureExt, StreamExt, TryFutureExt,
 	future::{join, join4},
-	stream::once,
+	stream::{empty, once},
 };
 use ruma::{
 	OwnedUserId, RoomId,
@@ -16,7 +16,7 @@ use ruma::{
 use tuwunel_core::{
 	Result, error, pair_of,
 	utils::{
-		BoolExt, FutureBoolExt, IterStream, ReadyExt, TryFutureExtExt,
+		BoolExt, FutureBoolExt, ReadyExt, TryFutureExtExt,
 		future::{OptionFutureExt, OptionStream, ReadyBoolExt},
 		stream::BroadbandExt,
 	},
@@ -24,7 +24,7 @@ use tuwunel_core::{
 use tuwunel_matrix::{Event, pdu::PduCount};
 use tuwunel_service::sync::Connection;
 
-use super::{SyncInfo, joined_since, share_encrypted_room};
+use super::{SyncInfo, collect_device_lists, joined_since};
 
 #[tracing::instrument(name = "e2ee", level = "trace", skip_all)]
 pub(super) async fn collect(sync_info: SyncInfo<'_>, conn: &Connection) -> Result<(E2EE, bool)> {
@@ -101,22 +101,34 @@ async fn device_lists(sync_info: SyncInfo<'_>, conn: &Connection) -> DeviceLists
 		})
 		.await;
 
-	let left = left
-		.into_iter()
-		.stream()
-		.broad_filter_map(async |user_id| {
-			share_encrypted_room(services, sender_user, &user_id)
-				.await
-				.is_false()
-				.then_some(user_id)
-		})
-		.collect()
-		.await;
+	// The crypto connection may have no lists or subscriptions. A live watch
+	// avoids scanning old leaves on every poll. Replays and restarts rescan.
+	let unchanged = conn
+		.departure_watch
+		.as_ref()
+		.is_some_and(|(pos, watch)| {
+			*pos == conn.globalsince && matches!(watch.has_changed(), Ok(false))
+		});
+	let departed = if unchanged {
+		empty().left_stream()
+	} else {
+		services
+			.state_cache
+			.rooms_left(sender_user)
+			.map(ToOwned::to_owned)
+			.right_stream()
+	};
 
-	DeviceLists {
-		changed: changed.into_iter().collect(),
+	collect_device_lists(
+		services,
+		sender_user,
+		conn.globalsince,
+		conn.next_batch,
+		changed,
 		left,
-	}
+		departed,
+	)
+	.await
 }
 
 #[tracing::instrument(level = "trace", skip_all, fields(room_id), ret)]
@@ -206,7 +218,7 @@ async fn collect_room(
 			.into_future()
 	});
 
-	services
+	let (changed, left) = services
 		.state_accessor
 		.state_added((since_shortstatehash, current_shortstatehash))
 		.broad_filter_map(async |(_shortstatekey, shorteventid)| {
@@ -234,12 +246,17 @@ async fn collect_room(
 
 			match membership {
 				| Join => changed.insert(user_id),
-				| Leave => left.insert(user_id),
+				| Leave | Ban => left.insert(user_id),
 				| _ => false,
 			};
 
 			(changed, left)
 		})
-		.map(Ok)
-		.await
+		.await;
+
+	let left = services
+		.users
+		.tracked_departures(sender_user, room_id, conn.globalsince, left)
+		.await;
+	Ok((changed, left))
 }

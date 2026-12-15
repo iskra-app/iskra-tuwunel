@@ -49,7 +49,7 @@ in the [Out of scope](#out-of-scope) section.
 |---|---|---:|---|---|
 | MSC4551 | 🟨 ◐ | 40/70 | Sliding Sync Extensions: Receipts | Receipt delivery exists; initial/rescope gaps. Client application excluded. |
 | MSC4548 | 🟨 ◐ | 70/90 | Sliding Sync Extensions: Account data | Client caching excluded; first-enable and independent room-scope gaps |
-| MSC4543 | 🟨 ◐ | 70/90 | Sliding Sync Extensions: End-to-end encryption | No-pos and count rules met; left misses departures, bans; claim race; flag held |
+| MSC4543 | 🟨 ◐ | 70/90 | Sliding Sync Extensions: End-to-end encryption | Opening, counts, [departures and bans](../../TESTING.md#device-departures-in-incremental-sync) tested. Claim race open, flag held. Score inherited. |
 | MSC4538 | ✅ ● | 90/100 | Sliding Sync Extensions: To-Device messages | Limit, ack, drain and flag per MSC; numeric since above position: 200, not 400 |
 | MSC4508 | 🟨 ◐ | 60/80 | Sliding Sync Extensions: Common format and Typing | Typing exists; joined-only filtering and scope reentry remain incomplete. |
 | MSC4458 | ✅ ● | 90/100 | Handling incoming JSON in the server-server API | Signed bodies parsed canonically before auth; refuses -0, which spec maps to 0 |
@@ -286,7 +286,7 @@ for spec compliance.
 | MSC2675 | 🟨 ◐ | 70/80 | 1.3 | Serverside aggregations of message relationships | thread+edit+reference bundled (edit/ref gated); reactions unbundled |
 | MSC3925 | 🟨 ● | 70/70 | 1.7 | m.replace aggregation with full event | Full m.replace fold; off by default (bundle_edit_relations); backfill unindexed |
 | MSC3970 | 🟨 ◐ | 70/80 | 1.7 | Scope transaction IDs to devices | txn key is user, device, txn with no path; redact untracked; echo user scoped |
-| MSC4543 | 🟨 ◐ | 70/90 | next | Sliding Sync Extensions: End-to-end encryption | No-pos and count rules met; left misses departures, bans; claim race; flag held |
+| MSC4543 | 🟨 ◐ | 70/90 | next | Sliding Sync Extensions: End-to-end encryption | Opening, counts, [departures and bans](../../TESTING.md#device-departures-in-incremental-sync) tested. Claim race open, flag held. Score inherited. |
 | MSC4548 | 🟨 ◐ | 70/90 | next | Sliding Sync Extensions: Account data | Client caching excluded; first-enable and independent room-scope gaps |
 | MSC2290 | 🟨 ● | 65/55 | 1.0 | Separate Endpoints for Binding Threepids | add endpoint (UIA+dupe) + HS email validation; IS-bind half out of scope |
 | MSC1915 | 🟨 ● | 60/55 | 1.0 | MSC 1915 - Add unbind 3PID APIs | delete + deactivate return id_server_unbind_result; IS unbind out of HS scope |

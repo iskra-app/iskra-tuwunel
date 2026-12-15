@@ -2,8 +2,17 @@ use futures::{
 	FutureExt, Stream, StreamExt, future::BoxFuture, pin_mut, stream::FuturesUnordered,
 };
 use ruma::{DeviceId, RoomId, UserId};
-use tuwunel_core::{implement, trace};
+use tokio::sync::watch::Receiver;
+use tuwunel_core::{Result, implement, trace};
 use tuwunel_database::{Interfix, Separator, serialize_key};
+
+/// Arm before choosing the next batch. A change during collection must
+/// invalidate the following pass even if it is beyond this batch's horizon.
+#[implement(super::Service)]
+pub fn watch_departures(&self, user: &UserId) -> Result<Receiver<()>> {
+	let key = serialize_key((user, Interfix))?;
+	Ok(self.db.userroomid_leftstate.subscribe(key))
+}
 
 /// Register all sync watchers for the given user, device, and rooms eagerly,
 /// then return a future that resolves when any watcher fires.

@@ -118,7 +118,7 @@ where
 ///
 /// Panics if the watcher mutex is poisoned.
 #[implement(super::Map)]
-fn subscribe(&self, key: KeyBuf) -> Receiver<()> {
+pub fn subscribe(&self, key: KeyBuf) -> Receiver<()> {
 	match self
 		.watch
 		.watchers

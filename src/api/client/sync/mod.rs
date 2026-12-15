@@ -2,11 +2,12 @@ mod profiles;
 mod v3;
 mod v5;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
-use futures::{StreamExt, pin_mut, stream::iter};
+use futures::{Stream, StreamExt, pin_mut, stream::iter};
 use ruma::{
-	EventId, RoomId, UserId,
+	EventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
+	api::client::sync::sync_events::DeviceLists,
 	events::{
 		AnyStrippedStateEvent, AnySyncStateEvent, StateEventType,
 		TimelineEventType::{RoomCreate, RoomMember},
@@ -20,7 +21,7 @@ use tuwunel_core::{
 	utils::{
 		BoolExt,
 		result::{LogErr, NotFound},
-		stream::{IterStream, ReadyExt, TryReadyExt, WidebandExt},
+		stream::{BroadbandExt, IterStream, ReadyExt, TryReadyExt, WidebandExt},
 		time::now_millis,
 	},
 	warn,
@@ -355,6 +356,52 @@ fn timeline_prev_batch(
 			| _ => *count,
 		})
 		.or(resume)
+}
+
+/// A peer can leave one shared room while the requester leaves another.
+/// Decide which devices to stop tracking only after merging both directions.
+async fn collect_device_lists(
+	services: &Services,
+	user: &UserId,
+	since: u64,
+	next_batch: u64,
+	mut changed: HashSet<OwnedUserId>,
+	left: HashSet<OwnedUserId>,
+	departed: impl Stream<Item = OwnedRoomId> + Send,
+) -> DeviceLists {
+	let candidates = departed
+		.broad_filter_map(async |room| {
+			services
+				.users
+				.departed_room_devices(user, &room, since, next_batch)
+				.await
+		})
+		.ready_fold(left, |mut all, members| {
+			all.extend(members);
+			all
+		})
+		.await;
+
+	let left = candidates
+		.into_iter()
+		.stream()
+		.broad_filter_map(async |peer: OwnedUserId| {
+			share_encrypted_room(services, user, &peer)
+				.await
+				.is_false()
+				.then_some(peer)
+		})
+		.collect::<Vec<_>>()
+		.await;
+
+	for peer in &left {
+		changed.remove(peer);
+	}
+
+	DeviceLists {
+		changed: changed.into_iter().collect(),
+		left,
+	}
 }
 
 async fn share_encrypted_room(

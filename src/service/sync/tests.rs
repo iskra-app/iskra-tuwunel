@@ -788,6 +788,21 @@ fn widened_fields_clear_once_acknowledged() {
 }
 
 #[test]
+fn departure_watch_does_not_change_connection_storage() {
+	let mut conn = Connection {
+		globalsince: 8,
+		next_batch: 10,
+		..Default::default()
+	};
+	let bytes = to_vec(&conn).expect("connection must encode");
+	let (_tx, rx) = tokio::sync::watch::channel(());
+	conn.departure_watch = Some((10, rx));
+	assert_eq!(to_vec(&conn).expect("live connection must encode"), bytes);
+	let restored: Connection = from_slice(&bytes).expect("connection must decode");
+	assert!(restored.departure_watch.is_none());
+}
+
+#[test]
 fn connection_cbor_is_compatible_across_versions() {
 	#[derive(Deserialize, Serialize)]
 	struct RoomV0 {

@@ -11,12 +11,9 @@ use ruma::{
 		filter::FilterDefinition,
 		sync::{
 			sync_events,
-			sync_events::{
-				DeviceLists,
-				v3::{
-					Filter, GlobalAccountData, InviteState, InvitedRoom, JoinedRoom, KnockState,
-					KnockedRoom, Presence, Response, Rooms, ToDevice,
-				},
+			sync_events::v3::{
+				Filter, GlobalAccountData, InviteState, InvitedRoom, JoinedRoom, KnockState,
+				KnockedRoom, Presence, Response, Rooms, ToDevice,
 			},
 		},
 	},
@@ -42,7 +39,7 @@ use tuwunel_matrix::event::Matches;
 use tuwunel_service::{Services, presence::Ping, users::InviteFilter};
 
 use super::{
-	super::{invite_permitted, profiles::collect as collect_profiles, share_encrypted_room},
+	super::{collect_device_lists, invite_permitted, profiles::collect as collect_profiles},
 	StateAfter,
 	joined::load_room as load_joined_room,
 	left::collect_rooms as collect_left_rooms,
@@ -400,17 +397,21 @@ async fn build_sync_events(
 	};
 
 	// The profile reads and the left-device fan-out both pend on the pool.
-	let (device_list_left, users) = join(
-		collect_device_list_left(services, sender_user, left_encrypted_users),
+	let (device_lists, users) = join(
+		collect_device_lists(
+			services,
+			sender_user,
+			since,
+			next_batch,
+			device_list_updates,
+			left_encrypted_users,
+			rooms.leave.keys().cloned().stream(),
+		),
 		collect_profiles(services, sender_user, profile_since, next_batch, filter, &rooms),
 	)
 	.await;
 
 	let presence_events = build_presence_events(presence_updates);
-	let device_lists = DeviceLists {
-		left: device_list_left,
-		changed: device_list_updates.into_iter().collect(),
-	};
 
 	let to_device = ToDevice {
 		events: to_device_events.unwrap_or_default(),
@@ -559,23 +560,6 @@ fn collect_global_account_data<'a>(
 		.changes_since(None, sender_user, since, Some(next_batch))
 		.ready_filter_map(|e| extract_variant!(e, AnyRawAccountDataEvent::Global))
 		.ready_filter(move |e| since != 0 || !is_empty_account_data_event(e))
-		.collect()
-}
-
-fn collect_device_list_left<'a>(
-	services: &'a Services,
-	sender_user: &'a UserId,
-	left_encrypted_users: HashSet<OwnedUserId>,
-) -> impl Future<Output = Vec<OwnedUserId>> + Send + 'a {
-	left_encrypted_users
-		.into_iter()
-		.stream()
-		.broad_filter_map(async |user_id: OwnedUserId| {
-			share_encrypted_room(services, sender_user, &user_id)
-				.await
-				.is_false()
-				.then_some(user_id)
-		})
 		.collect()
 }
 

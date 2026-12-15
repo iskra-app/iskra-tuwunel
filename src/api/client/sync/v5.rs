@@ -54,7 +54,7 @@ use self::{
 	range::collect as collect_ranges,
 	selector::selector,
 };
-use super::{joined_since, share_encrypted_room};
+use super::{collect_device_lists, joined_since};
 use crate::{ClientIp, Ruma, utils::poll_deadline};
 
 #[derive(Copy, Clone)]
@@ -234,6 +234,12 @@ pub(crate) async fn sync_events_v5_route(
 			.watch(sender_user, sender_device, services.state_cache.rooms_joined(sender_user))
 			.await;
 
+		let departure_watch = conn
+			.extensions
+			.e2ee
+			.enabled
+			.then(|| services.sync.watch_departures(sender_user))
+			.transpose()?;
 		conn.next_batch = services.globals.wait_pending().await?;
 		let direct_rooms = services
 			.account_data
@@ -261,6 +267,7 @@ pub(crate) async fn sync_events_v5_route(
 			apply_ranges(&conn, &window, &mut ranges, &mut extensions);
 			conn.update_rooms_epilogue(since, ranges.room_updates());
 			conn.update_profiles_epilogue();
+			conn.departure_watch = departure_watch.map(|watch| (conn.next_batch, watch));
 			response.rooms = ranges.into_payloads();
 			let keys_answer = woken || extensions.keys_changed();
 

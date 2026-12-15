@@ -4,15 +4,15 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 
 ## Counts
 
-- Test groups: 229. Passing: **87.8%**
-  - ✅ `pass`: 201
-  - 🟨 `some`: 8
+- Test groups: 229. Passing: **88.2%**
+  - ✅ `pass`: 202
+  - 🟨 `some`: 7
   - 🟥 `fail`: 20
   - ⬛ `skip`: 0
 
-- Subtests: 640. Passing: **84.7%**
-  - ✅ `pass`: 542
-  - 🟥 `fail`: 90
+- Subtests: 640. Passing: **85.0%**
+  - ✅ `pass`: 544
+  - 🟥 `fail`: 88
   - ⬛ `skip`: 8
 
 ## All Top-Level Tests
@@ -47,7 +47,7 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | 24/0/1 | `DelayedEvents` |
 | ✅ | 1/0/0 | `DeletingDeviceRemovesDeviceLocalNotificationSettings` |
 | ✅ | – | `DemotingUsersViaUsersDefault` |
-| 🟨 | 8/2/0 | `DeviceListUpdates` |
+| ✅ | 10/0/0 | `DeviceListUpdates` |
 | ✅ | 2/0/0 | `DeviceListsUpdateOverFederation` |
 | 🟥 | – | `DeviceListsUpdateOverFederationOnRoomJoin` |
 | ✅ | 7/0/0 | `DeviceManagement` |

@@ -37,6 +37,12 @@ The [key changes route](../src/api/client/keys/get_key_changes.rs) reads the use
 
 The end of the interval matters across rooms. A second shared encrypted room keeps the peer tracked. Where its state still matches the requested position, the membership index answers that check. If the room has moved on, the service uses its historical snapshot. A profile update that replaces a join with a join therefore leaves tracking intact. The query visits the requester's joined and retained left rooms. Enumerating all members is confined to rooms the requester stopped sharing. See [coverage and scope](TESTING.md#device-tracking-between-two-sync-tokens).
 
+### Device tracking during sync
+
+The [shared sync code](../src/api/client/sync/mod.rs) combines two sources. In joined rooms, membership changes nominate peers who left or were banned. In rooms the requester left, the [users service](../src/service/users/device_lists.rs) retrieves the peers from the previous sync position. Both sources require prior encrypted-room membership. The server checks each distinct candidate for another shared encrypted room and removes confirmed departures from `changed`.
+
+Classic sync already collects departures in its room pass. [Sliding Sync](../src/api/client/sync/v5/extensions/e2ee.rs) also serves clients that request E2EE without subscribing to any rooms. To avoid a scan of all retained leaves on each poll, the connection holds a [watch](../src/service/sync/watch.rs) on the user's existing departure index and the position it covers. Registration precedes the sample of the next batch. A concurrent write therefore also invalidates the following pass. Only an unchanged watch at the requested position permits skipping the scan. Retries from an older position, closed watches and restarts fall back to the index. The watch stays in memory and leaves the persisted connection bytes unchanged.
+
 ## Operational boundaries
 
 - Native credentials, UIA, external identity providers, the native OAuth issuer and MAS provisioning have different token and session owners. Configuration determines which flows discovery advertises. [Authentication guide](authentication.md) · [Feature discovery](../src/api/client/versions.rs)

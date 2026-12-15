@@ -289,3 +289,28 @@ The first revision of `src/service/users/device_lists.rs` passed both subtests, 
 The stock runner with `'^(TestDeviceListUpdates|TestDeviceManagement|TestUploadKeyIdempotency)$'` gave 17 passing rows and three failures. Both leave cases in the separate sync path and their parent still failed. The additional case above runs independently of the baseline.
 
 [Matrix](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv3keyschanges) distinguishes changes to keys from the end of encrypted-room sharing. [Synapse](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/rest/client/keys.py#L378-L404) computes changes from the earlier position through the present. The fork uses both ends of the requested interval. A later departure from the second room must leave a repeated query for the first interval unchanged.
+
+### Device departures in incremental sync
+
+The [classic contract](https://spec.matrix.org/v1.19/client-server-api/#e2e-extensions-to-sync) and accepted [MSC4543](https://github.com/matrix-org/matrix-spec-proposals/blob/e0a9359671ada422a37fd73515dd3c76800e80cf/proposals/4543-sliding-sync-extension-e2ee.md#device-lists) use `device_lists.left` when users stop sharing encrypted rooms. MSC4543 supersedes [MSC3884](https://github.com/matrix-org/matrix-spec-proposals/pull/3884). The fixture uses the [MSC4186](https://github.com/matrix-org/matrix-spec-proposals/pull/4186) endpoint `/_matrix/client/unstable/org.matrix.simplified_msc3575/sync` with `extensions.e2ee.enabled`. [Synapse's E2EE handler](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/handlers/sliding_sync/extensions.py#L393-L442) calculates changes from the previous position independently of room selection.
+
+At `c70b4f265`, the [HTTP fixture](../src/main/tests/device_list_departures.rs) failed on the missing classic departure. The two stock `TestDeviceListUpdates/when_leaving_a_room_with_*` cases timed out. For both accounts the fixture now drives classic sync, a Sliding Sync list and a separate E2EE connection without lists. It distinguishes leaving the first room from leaving the last, and checks a later member, rejoining, a ban, a declined invitation, plaintext rooms and overlapping key updates.
+
+```sh
+git log -1 -S 'pub departure_watch:' --format=%H -- src/service/sync/mod.rs
+cargo +stable test --locked --no-default-features -p tuwunel_service --lib sync::tests:: -- --test-threads=2
+cargo +stable test --locked --no-default-features -p tuwunel_api_client --lib sync:: -- --test-threads=2
+cargo +stable test --locked --no-default-features -p tuwunel \
+  --test device_list_departures --test sync_join_detection --test sync_lazy_members_device_lists \
+  --test sync_v5_device_extensions --test device_list_change_record --test sync_v5_rescinded_invite \
+  --test sync_left_foreign_count --test sync_left_foreign_state
+CI=true docker/bake.sh complement-testee
+complement_baseline_gate=0 complement_results_dir=target/complement-devices-focused \
+  bash docker/complement.sh '^(TestDeviceListUpdates|TestDeviceManagement|TestUploadKeyIdempotency)$'
+```
+
+On macOS, 54 service tests and 99 client API tests passed. All nine tests across the eight HTTP targets passed, including a retry after a lost response and `/keys/changes` using the crypto connection's positions. The service tests also verify that a live watch leaves the CBOR representation unchanged.
+
+On Linux ARM64 the all-features nightly testee (manifest `d8edef4f75fad5358eb274f9189fb3904f06e1d99020893caa5edb903e6d5183`) passed all 20 stock rows, including both previously failing cases and their parent. The independent single-server and two-server [key changes checks](#device-tracking-between-two-sync-tokens) passed again.
+
+The [full run](#successors-of-rejected-events) using `complement_results_dir=target/complement-devices-full` yielded **747 pass / 115 fail / 8 skip**. Top-level records were 203 pass / 27 fail. Nested records were 544 pass / 88 fail / 8 skip. Exactly the same three rows changed from fail to pass compared with `c70b4f265`. The output SHA-256 was `5c3415719fa207ae5f75489c5172c271c01694d252b595489cb578df96953ff1`. After shortening three local names in the classic handler and formatting a test, stable Clippy for the eight targets, nightly rustfmt and the HTTP departure fixture passed.

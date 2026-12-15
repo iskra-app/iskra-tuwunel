@@ -315,10 +315,13 @@ pub(super) async fn load_room(
 		prev_batch,
 	};
 
-	let (joined_room, device_list_updates, left_encrypted_users) =
-		finalize_joined_room(finalize).await;
+	let (joined_room, changed, candidates) = finalize_joined_room(finalize).await;
+	let left = services
+		.users
+		.tracked_departures(sender_user, room_id, since, candidates)
+		.await;
 
-	Ok((joined_room, device_list_updates, left_encrypted_users))
+	Ok((joined_room, changed, left))
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -854,6 +857,10 @@ fn timeline_membership_changes(
 }
 
 fn extract_membership(event: &PduEvent) -> Option<(MembershipState, OwnedUserId)> {
+	if *event.event_type() != RoomMember {
+		return None;
+	}
+
 	let content: RoomMemberEventContent = event.get_content().ok()?;
 	let user_id: OwnedUserId = event.state_key()?.parse().ok()?;
 
@@ -882,7 +889,6 @@ async fn gather_device_list_updates(
 	state_events
 		.iter()
 		.filter(|_| !initial)
-		.filter(|state_event| *state_event.event_type() == RoomMember)
 		.filter_map(extract_membership)
 		.chain(timeline_membership_changes)
 		.fold(lists, |(mut dlu, mut leu): pair_of!(HashSet<_>), (membership, user_id)| {
@@ -890,7 +896,7 @@ async fn gather_device_list_updates(
 
 			match membership {
 				| Join => dlu.insert(user_id),
-				| Leave => leu.insert(user_id),
+				| Leave | Ban => leu.insert(user_id),
 				| _ => false,
 			};
 
