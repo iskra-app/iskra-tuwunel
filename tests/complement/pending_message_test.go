@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,16 +18,23 @@ import (
 	"github.com/matrix-org/gomatrixserverlib/spec"
 )
 
-// A remote event may pass its declared auth before the room has the
-// history to place it. A member must see neither a direct read nor a sync
-// entry until the missing predecessor arrives and the event is accepted.
-func TestIskraPendingMessageVisibility(t *testing.T) {
+type heldHistory struct {
+	peer                *federation.Server
+	local               *client.CSAPI
+	roomID, base, since string
+	message             func(string, string) gomatrixserverlib.PDU
+	send                func(gomatrixserverlib.TransactionID, gomatrixserverlib.PDU)
+	read                func(gomatrixserverlib.PDU, int)
+}
+
+func newHeldHistory(t *testing.T) heldHistory {
+	t.Helper()
 	d := complement.Deploy(t, 1)
-	defer d.Destroy(t)
+	t.Cleanup(func() { d.Destroy(t) })
 	peer := federation.NewServer(t, d, federation.HandleKeyRequests(),
 		federation.HandleTransactionRequests(nil, nil))
 	stop := peer.Listen()
-	defer stop()
+	t.Cleanup(stop)
 	local := d.Register(t, "hs1", helpers.RegistrationOpts{})
 	roomID := local.MustCreateRoom(t, map[string]interface{}{"room_version": "10", "preset": "public_chat"})
 	remote := peer.UserID("author")
@@ -42,26 +50,8 @@ func TestIskraPendingMessageVisibility(t *testing.T) {
 		room.AddEvent(event)
 		return event
 	}
-	first := makeMessage(base, "missing")
-	second := makeMessage(first.EventID(), "initial delivery")
-
-	peer.Mux().HandleFunc("/_matrix/federation/v1/get_missing_events/{room}", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(map[string]any{"events": []any{}}); err != nil {
-			t.Errorf("encode batch: %v", err)
-		}
-	})
-	unavailable := func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		if err := json.NewEncoder(w).Encode(map[string]string{"errcode": "M_NOT_FOUND", "error": "history unavailable"}); err != nil {
-			t.Errorf("encode error: %v", err)
-		}
-	}
-	peer.Mux().HandleFunc("/_matrix/federation/v1/event/{event}", unavailable)
-	peer.Mux().HandleFunc("/_matrix/federation/v1/state_ids/{room}", unavailable)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	send := func(txnID gomatrixserverlib.TransactionID, event gomatrixserverlib.PDU) {
 		t.Helper()
 		result, err := peer.FederationClient(d).SendTransaction(ctx, gomatrixserverlib.Transaction{
@@ -83,6 +73,36 @@ func TestIskraPendingMessageVisibility(t *testing.T) {
 			t.Errorf("read returned %d, want %d", res.StatusCode, status)
 		}
 	}
+	return heldHistory{
+		peer: peer, local: local, roomID: roomID, base: base, since: since,
+		message: makeMessage, send: send, read: read,
+	}
+}
+
+// A remote event may pass its declared auth before the room has the
+// history to place it. A member must see neither a direct read nor a sync
+// entry until the missing predecessor arrives and the event is accepted.
+func TestIskraPendingMessageVisibility(t *testing.T) {
+	h := newHeldHistory(t)
+	local, roomID := h.local, h.roomID
+	first := h.message(h.base, "missing")
+	second := h.message(first.EventID(), "initial delivery")
+
+	h.peer.Mux().HandleFunc("/_matrix/federation/v1/get_missing_events/{room}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{"events": []any{}}); err != nil {
+			t.Errorf("encode batch: %v", err)
+		}
+	})
+	unavailable := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		if err := json.NewEncoder(w).Encode(map[string]string{"errcode": "M_NOT_FOUND", "error": "history unavailable"}); err != nil {
+			t.Errorf("encode error: %v", err)
+		}
+	}
+	h.peer.Mux().HandleFunc("/_matrix/federation/v1/event/{event}", unavailable)
+	h.peer.Mux().HandleFunc("/_matrix/federation/v1/state_ids/{room}", unavailable)
 	receipt := func(status int) {
 		t.Helper()
 		path := []string{"_matrix", "client", "v3", "rooms", roomID, "receipt", "m.read.private", second.EventID()}
@@ -93,11 +113,11 @@ func TestIskraPendingMessageVisibility(t *testing.T) {
 		}
 	}
 
-	send("pending", second)
-	read(first, http.StatusNotFound)
-	read(second, http.StatusNotFound)
+	h.send("pending", second)
+	h.read(first, http.StatusNotFound)
+	h.read(second, http.StatusNotFound)
 	receipt(http.StatusNotFound)
-	req := client.SyncReq{Since: since, TimeoutMillis: "0"}
+	req := client.SyncReq{Since: h.since, TimeoutMillis: "0"}
 	response, _ := local.MustSync(t, req)
 	for _, ev := range response.Get("rooms.join").Map()[roomID].Get("timeline.events").Array() {
 		if ev.Get("event_id").Str == second.EventID() {
@@ -105,11 +125,11 @@ func TestIskraPendingMessageVisibility(t *testing.T) {
 		}
 	}
 
-	send("predecessor", first)
-	read(first, http.StatusOK)
-	read(second, http.StatusNotFound)
-	send("redelivery", second)
-	read(second, http.StatusOK)
+	h.send("predecessor", first)
+	h.read(first, http.StatusOK)
+	h.read(second, http.StatusNotFound)
+	h.send("redelivery", second)
+	h.read(second, http.StatusOK)
 	receipt(http.StatusOK)
 	local.MustSyncUntil(t, req, client.SyncTimelineHasEventID(roomID, second.EventID()))
 	response, _ = local.MustSync(t, req)
@@ -122,6 +142,91 @@ func TestIskraPendingMessageVisibility(t *testing.T) {
 	if !reflect.DeepEqual(got, []string{first.EventID(), second.EventID()}) {
 		t.Errorf("got %d messages, want both in order", len(got))
 	}
+}
+
+// The first delivery leads to a non-canonical reply. The second delivery
+// extends the same chain, with its direct parent already cached as an outlier.
+// It must ask for the new window and be able to recover on a good response.
+func TestIskraRetryMissingHistory(t *testing.T) {
+	t.Run("bad_event", func(t *testing.T) { retryHeldHistory(t, false) })
+	t.Run("valid_prefix", func(t *testing.T) { retryHeldHistory(t, true) })
+}
+
+func retryHeldHistory(t *testing.T, validPrefix bool) {
+	h := newHeldHistory(t)
+	local, roomID := h.local, h.roomID
+	first := h.message(h.base, "missing")
+	second := h.message(first.EventID(), "initial delivery")
+	third := h.message(second.EventID(), "fresh delivery")
+
+	// Keep the signed original for the second batch. A valid prefix
+	// must not place the child before the whole reply has decoded.
+	var invalid map[string]any
+	if err := json.Unmarshal(first.JSON(), &invalid); err != nil {
+		t.Fatal(err)
+	}
+	invalid["content"].(map[string]any)["non_integer"] = 0.5
+	var calls atomic.Int32
+	h.peer.Mux().HandleFunc("/_matrix/federation/v1/get_missing_events/{room}", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Earliest []string `json:"earliest_events"`
+			Latest   []string `json:"latest_events"`
+			Limit    *int     `json:"limit"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode: %v", err)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		head := second.EventID()
+		batch := []any{invalid}
+		switch calls.Add(1) {
+		case 1:
+			if validPrefix {
+				batch = []any{json.RawMessage(first.JSON()), invalid}
+			}
+		case 2:
+			head = third.EventID()
+			batch = []any{json.RawMessage(second.JSON()), json.RawMessage(first.JSON())}
+		default:
+			t.Error("extra missing-events window")
+		}
+		if !reflect.DeepEqual(req.Earliest, []string{h.base}) || !reflect.DeepEqual(req.Latest, []string{head}) {
+			t.Error("request has the wrong frontier or head")
+		}
+		if req.Limit != nil && *req.Limit != 10 {
+			t.Error("unexpected missing-events limit")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{"events": batch}); err != nil {
+			t.Errorf("reply: %v", err)
+		}
+	})
+	h.send("first", second)
+	if calls.Load() != 1 {
+		t.Fatalf("got %d windows on initial delivery", calls.Load())
+	}
+	h.read(first, http.StatusNotFound)
+	h.read(second, http.StatusNotFound)
+	h.send("second", third)
+	if calls.Load() != 2 {
+		t.Fatalf("got %d windows after fresh delivery, want 2", calls.Load())
+	}
+	req := client.SyncReq{Since: h.since}
+	local.MustSyncUntil(t, req, client.SyncTimelineHasEventID(roomID, third.EventID()))
+	response, _ := local.MustSync(t, req)
+	var got []string
+	for _, ev := range response.Get("rooms.join").Map()[roomID].Get("timeline.events").Array() {
+		if ev.Get("type").Str == "m.room.message" {
+			got = append(got, ev.Get("event_id").Str)
+		}
+	}
+	if !reflect.DeepEqual(got, []string{first.EventID(), second.EventID(), third.EventID()}) {
+		t.Errorf("got %d messages, want all three in order", len(got))
+	}
+	h.read(first, http.StatusOK)
+	h.read(second, http.StatusOK)
+	h.read(third, http.StatusOK)
 }
 
 // A remote join supplies room state without a local timeline entry. Read

@@ -4,10 +4,10 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 
 ## Counts
 
-- Test groups: 229. Passing: **89.1%**
-  - ✅ `pass`: 204
+- Test groups: 229. Passing: **89.5%**
+  - ✅ `pass`: 205
   - 🟨 `some`: 5
-  - 🟥 `fail`: 20
+  - 🟥 `fail`: 19
   - ⬛ `skip`: 0
 
 - Subtests: 643. Passing: **85.7%**
@@ -159,7 +159,7 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | – | `NotPresentUserCannotBanOthers` |
 | ✅ | – | `OlderLeftRoomsNotInLeaveSection` |
 | 🟥 | – | `OutboundFederationEventSizeGetMissingEvents` |
-| 🟥 | – | `OutboundFederationIgnoresMissingEventWithBadJSONForRoomVersion6` |
+| ✅ | – | `OutboundFederationIgnoresMissingEventWithBadJSONForRoomVersion6` |
 | ✅ | 1/0/0 | `OutboundFederationProfile` |
 | ✅ | – | `OutboundFederationSend` |
 | 🟥 | 0/59/6 | `PartialStateJoin` |

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, iter::once, time::Duration};
+use std::{collections::HashMap, iter::once, num::NonZeroUsize, time::Duration};
 
 use futures::{
 	FutureExt, StreamExt, TryStreamExt,
@@ -6,26 +6,35 @@ use futures::{
 };
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId,
-	int, uint,
+	RoomVersionId, int, uint,
 };
 use serde_json::value::RawValue as RawJsonValue;
 use tokio::time::{Instant, timeout_at};
 use tuwunel_core::{
-	Result, err, implement,
+	Err, Result,
+	arrayvec::ArrayVec,
+	err, implement,
 	utils::{
 		BoolExt,
+		result::NotFound,
 		stream::{IterStream, automatic_width},
 	},
 };
 use tuwunel_matrix::{
 	Event, PduEvent,
 	event::gen_event_id,
-	pdu::{MAX_PREV_EVENTS, check_room_id},
+	pdu::{MAX_PDU_BYTES, MAX_PREV_EVENTS, check_room_id},
 	room::state::resolution::topological_sort,
+	room_version,
 };
 
 use super::eval::Eval;
 use crate::fetcher::{EventWindow, Op, Opts};
+
+const MISSING_LIMIT: usize = 10;
+const MISSING_BATCH: NonZeroUsize = NonZeroUsize::new(MISSING_LIMIT).unwrap();
+// The fetcher supplies the compact array, with two brackets and N-1 commas.
+const MISSING_BYTES: usize = MISSING_LIMIT * (MAX_PDU_BYTES + 1) + 1;
 
 pub(super) type Pdus = HashMap<OwnedEventId, (PduEvent, CanonicalJsonObject)>;
 
@@ -101,9 +110,10 @@ where
 		.await
 		.unwrap_or(has_gap);
 
-	has_gap
-		.then_async(|| self.prefetch_missing_events(eval))
-		.await;
+	let mut prefetched = has_gap;
+	if has_gap {
+		self.prefetch_missing_events(eval).await?;
+	}
 
 	let mut todo_outlier_stack: FuturesOrdered<_> = initial_set
 		.try_stream()
@@ -189,6 +199,12 @@ where
 			for prev_prev in pdu.prev_events() {
 				if graph.contains_key(prev_prev) {
 					continue;
+				}
+
+				if !prefetched {
+					prefetched = self
+						.prefetch_ancestor_gap(eval, prev_prev)
+						.await?;
 				}
 
 				let prev_prev = prev_prev.to_owned();
@@ -277,12 +293,50 @@ where
 		.is_err()
 }
 
+/// A stored outlier may hide a gap left by an earlier delivery. Spend the
+/// walk's one window at the first missing ancestor, still using the new tip
+/// and the room's accepted extremities. Return whether the window was used.
+#[implement(super::Service)]
+async fn prefetch_ancestor_gap(&self, eval: Eval<'_>, ancestor: &EventId) -> Result<bool> {
+	let timeline = &self.services.timeline;
+	// A mapped frontier whose PDU row is unreadable still belongs to the
+	// ordinary state walk and its federation fallback. Only an unplaced,
+	// uncached ancestor opens a new history window.
+	let known = async || -> Result<bool> {
+		Ok(timeline
+			.pdu_position(ancestor)
+			.await?
+			.pdu_id(ancestor)?
+			.is_some()
+			|| timeline
+				.outlier_pdu_exists(ancestor)
+				.await
+				.present()?
+				.is_some()
+			|| self
+				.rejected_prev(eval.room_id, ancestor)
+				.await?
+				.is_some())
+	};
+	if known().await? {
+		return Ok(false);
+	}
+
+	if self.prefetch_missing_events(eval).await? || known().await? {
+		return Ok(true);
+	}
+
+	Err!(Request(NotFound("Missing history behind a stored event")))
+}
+
 /// Fill the prev gap below `incoming_event_id` with one `/get_missing_events`
 /// batch, landing each returned event as a local outlier so the per-event walk
 /// resolves it without a federation fetch. `latest_events` is the held event
 /// the server walks back from, bounded by our forward extremities so it returns
-/// only the gap; best effort, so a failed batch or rejected event just leaves
-/// that id for the walk.
+/// only the gap. A valid response (even empty) permits the per-event walk.
+/// A transport failure leaves the initial gap on its usual fallback path.
+/// On a retry behind an outlier, avoid repeating the same requests without
+/// a response or a concurrent delivery of the missing event.
 #[implement(super::Service)]
 #[tracing::instrument(name = "missing", level = "debug", skip_all)]
 async fn prefetch_missing_events(
@@ -294,7 +348,7 @@ async fn prefetch_missing_events(
 		room_version,
 		..
 	}: Eval<'_>,
-) {
+) -> Result<bool> {
 	let boundary: EventWindow = self
 		.services
 		.state
@@ -306,28 +360,52 @@ async fn prefetch_missing_events(
 	let opts = Opts::new(Op::MissingEvents, room_id.to_owned())
 		.latest_events([incoming_event_id.to_owned()])
 		.earliest_events(boundary)
+		.backfill_limit(MISSING_BATCH)
 		.hint(origin.to_owned())
 		.room_version(room_version.to_owned())
 		.attempt_limit(super::EVENT_FETCH_ATTEMPT_LIMIT)
 		.fanout_for_op();
 
 	let Ok(outcome) = self.services.fetcher.fetch(opts).await else {
-		return;
+		return Ok(false);
 	};
 
-	let Ok(events) = serde_json::from_slice::<Vec<Box<RawJsonValue>>>(&outcome.bytes) else {
-		return;
-	};
-
-	events
+	missing_events(&outcome.bytes, room_version)?
 		.into_iter()
 		.stream()
 		.for_each_concurrent(automatic_width(), async |pdu| {
-			self.land_missing_event(eval, &pdu)
+			self.land_missing_event(eval, pdu)
 				.map(Result::ok)
 				.await;
 		})
 		.await;
+
+	Ok(true)
+}
+
+/// Decode before landing the first outlier. A non-canonical reply in a
+/// strict room cannot supply part of a gap or trigger individual fetches
+/// for the rest. Older rooms keep skipping undecodable entries.
+fn missing_events(bytes: &[u8], version: &RoomVersionId) -> Result<Vec<CanonicalJsonObject>> {
+	if bytes.len() > MISSING_BYTES {
+		return Err!(BadServerResponse("Large missing-events batch"));
+	}
+
+	let raw: ArrayVec<&RawJsonValue, MISSING_LIMIT> = serde_json::from_slice(bytes)
+		.map_err(|_| err!(BadServerResponse("Invalid missing-events batch")))?;
+	let strict = room_version::rules(version)?
+		.authorization
+		.strict_canonical_json;
+	let mut events = Vec::with_capacity(raw.len());
+	for pdu in raw {
+		match serde_json::from_str(pdu.get()) {
+			| Ok(value) => events.push(value),
+			| Err(_) if strict => return Err!(BadServerResponse("Non-canonical missing event")),
+			| Err(_) => {},
+		}
+	}
+
+	Ok(events)
 }
 
 /// Authenticate and persist one event from the missing-events batch as an
@@ -337,11 +415,8 @@ async fn prefetch_missing_events(
 async fn land_missing_event(
 	&self,
 	eval @ Eval { room_id, room_version, .. }: Eval<'_>,
-	pdu: &RawJsonValue,
+	value: CanonicalJsonObject,
 ) -> Result {
-	let value: CanonicalJsonObject = serde_json::from_str(pdu.get())
-		.map_err(|e| err!(BadServerResponse("missing-events pdu is not canonical json: {e}")))?;
-
 	value
 		.get("room_id")
 		.and_then(CanonicalJsonValue::as_str)
@@ -362,4 +437,51 @@ async fn land_missing_event(
 	Box::pin(self.handle_outlier_pdu(missing, value))
 		.await
 		.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+	use ruma::RoomVersionId;
+	use tuwunel_core::Result;
+
+	use super::{MISSING_BYTES, MISSING_LIMIT, missing_events};
+
+	#[test]
+	fn strict_rooms_require_a_canonical_batch_before_storing_anything() -> Result {
+		for bad in ["0.25", "1.0", "1e2", "-0", "9007199254740992"] {
+			let mixed = format!(r#"[{{"depth":1}},{{"content":{{"n":{bad}}}}}]"#);
+			for version in [RoomVersionId::V6, RoomVersionId::V10, RoomVersionId::V12] {
+				assert!(missing_events(mixed.as_bytes(), &version).is_err(), "{version}: {bad}");
+			}
+			let legacy = missing_events(mixed.as_bytes(), &RoomVersionId::V5)?;
+			assert_eq!(legacy.len(), 1);
+			assert!(legacy[0].contains_key("depth"));
+		}
+		Ok(())
+	}
+
+	#[test]
+	fn missing_event_window_accepts_empty_and_stops_at_the_request_limit() -> Result {
+		let version = &RoomVersionId::V10;
+		assert!(missing_events(b"[]", version)?.is_empty());
+		missing_events(b"{}", version).expect_err("missing array");
+		let full = vec![serde_json::json!({"depth": 7}); MISSING_LIMIT];
+		let mut bytes = serde_json::to_vec(&full)?;
+		assert_eq!(missing_events(&bytes, version)?.len(), MISSING_LIMIT);
+		bytes.pop();
+		bytes.extend_from_slice(b",{}]");
+		missing_events(&bytes, version).expect_err("too many events");
+		Ok(())
+	}
+
+	#[test]
+	fn missing_event_window_bounds_bytes_before_decoding() -> Result {
+		let version = &RoomVersionId::V10;
+		let mut bytes = b"[]".to_vec();
+		bytes.resize(MISSING_BYTES, b' ');
+		assert!(missing_events(&bytes, version)?.is_empty());
+		bytes.push(b' ');
+		missing_events(&bytes, version).expect_err("oversized window");
+		Ok(())
+	}
 }

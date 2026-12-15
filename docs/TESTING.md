@@ -471,3 +471,52 @@ PY
 | --- | ---: | ---: | ---: | ---: |
 | `gap-full` | 281 | 142856 | 158848 | 207846 |
 | `vis-full` | 281 | 143560 | 159036 | 196911 |
+
+### Retrying history after a non-canonical reply
+
+[Matrix missing events](https://spec.matrix.org/v1.19/server-server-api/#post_matrixfederationv1get_missing_eventsroomid) requests predecessors of a new tip up to the supplied boundary and defaults to ten events. [Room version 6](https://spec.matrix.org/v1.19/rooms/v6/#canonical-json) introduced strict canonical JSON. [Synapse's fetcher](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/federation/federation_client.py#L1687-L1746) parses the list before further processing. Its [event parser](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/federation/federation_base.py#L309-L373) checks the room's canonical JSON rule.
+
+The [pinned Complement test](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/federation_room_get_missing_events_test.go#L166-L337) uses the server's default version, despite the v6 name. A peer returns a number with a fractional part, then pushes a child of the event whose history is still missing. The first tip has an outlier row by this point. Previously the walk treated its presence as a closed gap and omitted the second window. The fixture checks the request and responds with `{}`, so it cannot establish eventual delivery.
+
+The [independent v10 case](../tests/complement/pending_message_test.go) checks the frontier and the new head, first with a malformed entry alone, then in a separate run with a valid entry before it. The second response supplies the original signed events in reverse order. Both runs require HTTP 404 before recovery and all three messages exactly once in order afterwards. Run the [standalone command](#state-across-a-history-gap) with `-run="^TestIskra(PendingMessageVisibility|InstalledAndRejectedState|RetryMissingHistory)$"` and input `tests/complement/pending_message_test.go`. Also repeat `TestIskraFetchedState` to cover the valid empty-window fallback.
+
+The published image and `97f9b9734` each made one window request across both deliveries in both subtests. The published image also allowed a direct read of the pending tip. With the valid prefix both controls returned HTTP 200 on the two reads before retry. The prefix was sufficient to place the tip even though the same response contained a non-canonical entry.
+
+```sh
+git log -1 -S 'prefetch_ancestor_gap' --format=%H -- src/service/rooms/event_handler/fetch_prev.rs
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 cargo +stable test --locked --no-default-features -p tuwunel_service \
+  --config 'profile.test.package.tuwunel_service.debug=0' --lib --jobs 1 -- \
+  rooms::event_handler:: rooms::timeline::rejoin:: fetcher:: --test-threads=2
+cargo +stable clippy --locked --no-default-features -p tuwunel_service --tests --jobs 1 --profile test
+CI=true docker/bake.sh complement-testee
+complement_baseline_gate=0 complement_results_dir=target/complement-retry-focused \
+  bash docker/complement.sh '^Test(OutboundFederationIgnoresMissingEventWithBadJSONForRoomVersion6|GapFilling.*|MessagesOverFederation|GetMissingEventsGapFilling|InboundCanReturnMissingEvents|Federation.*History.*|FetchHistorical.*|InboundFederationRejectsEventsWithRejectedAuthEvents|MSC4284PolicyServer|MSC4354.*|EventAuth|MSC4297StateResolutionV2_1.*)$'
+```
+
+All 117 selected service tests passed on macOS, including the three window tests. Coverage includes an empty response, the exact event count and byte limits, one over each limit, fractional and exponent notation, negative zero and an out-of-range integer. The v5 path keeps only decodable entries. The v6, v10 and v12 paths reject a mixed response. Stable Clippy emitted the existing manifest notices only.
+
+The ARM64 all-features testee `sha256:eec223dbb2165ab7f040e33a293ead5222a2c5ad4f9fc43c60dd7af3afe9034a` passed all four standalone pending-event cases and both state-fetch cases. The focused run returned 50 passes and the [known deep-chain failure](#rejected-events-in-the-deep-chain-test). Reproduce the full suite with the same testee and no test filter.
+
+```sh
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 cargo +stable test --locked --no-default-features -p tuwunel \
+  --config 'profile.test.package.tuwunel_service.debug=0' --config 'profile.test.package.tuwunel_api_client.debug=0' --jobs 1 \
+  --test state_local_build --test federation_prev_event_room \
+  --test federation_rejected_prev --test federation_room_event_binding
+for run in retry-full retry-clean; do
+  complement_baseline_gate=0 complement_results_dir=target/complement-$run bash docker/complement.sh
+  grep -F '"Test":"TestGapFillingDeepChain"' target/complement-$run/logs.jsonl | awk -f tests/complement/check-gap-visibility.awk
+done
+```
+
+| Complete run | Pass / fail / skip including parents | SHA-256 of `results.jsonl` |
+| --- | --- | --- |
+| `retry-full` | 756 / 109 / 8 | `8105a239b908ea820286eab54e99bab9a63c909bef7811178bea745dfffcb88f` |
+| `retry-clean` | 757 / 108 / 8 | `cfa990c1bf6ed63e57d074195e64b3dfe983b2b3492c6818e49c5e6b064a3719` |
+
+Both runs recovered `TestOutboundFederationIgnoresMissingEventWithBadJSONForRoomVersion6` and passed the additional deep-chain check. The first run also lost `TestUnbanViaInvite` while waiting for the ban. The receiving server had already stored it when the initial sync completed. The test passed ten times in isolation on each side of the change. A separate two-server reproduction that waits for the ban before requesting a fresh sync exposed the same missing departure on both builds.
+
+In the second full run only the missing-history result changed from `97f9b9734`. It had 206 passing and 24 failing parent rows, 551 / 84 / 8 nested rows and 205 passing, 5 mixed and 19 failing groups. Across 281 testee processes the median and p95 peak RSS were 142872 and 160380 KiB, with median CPU time 203299 µs. The same [measurement](#rejected-events-in-the-deep-chain-test) on `vis-full` gave 143560 KiB, 159036 KiB and 196911 µs. These are whole-suite observations.
+
+The native [missing-frontier case](../src/main/tests/state_local_build/missing_rows.rs) caught a regression after those two full runs. It removes the event body while preserving the timeline position and state. The first implementation treated this as missing history and stopped before the state walk. The revised walk checks the placement index separately. A damaged mapping fails the lookup, a missing body at a recorded position reaches the original state recovery path, and a truly absent ancestor can still trigger the retry. The existing test then passed all twenty cases on its own. The three HTTP targets for room binding, previous events and rejected predecessors also passed. Nightly `cargo fmt --all -- --check` and gofmt were clean.
+
+After that correction the ARM64 nightly all-features testee `sha256:c5e4ae1d898277b1b668228c2152ccdee7ea5f535651319a58c0ea97b2c6b018` passed all six standalone peer cases on Linux. The native run of all 117 selected service tests and stable Clippy passed on macOS. The same filter in `retry-final-focused` again reported 50 passes and one failure. The third complete run, `retry-final-full`, reproduced `retry-clean` byte for byte (757 / 108 / 8). Its report is the checked-in expectation. The deep-chain guard passed in both final runs. Across 281 processes median and p95 peak RSS reached 143968 and 160656 KiB, with median CPU time 209092 µs.
