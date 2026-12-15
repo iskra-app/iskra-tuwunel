@@ -19,6 +19,7 @@ mod parse_incoming_pdu;
 mod policy_server;
 mod prev_walk;
 mod provenance;
+mod rejected_prev;
 mod resolve_state;
 mod state_at_incoming;
 mod state_local_build;
@@ -92,6 +93,7 @@ struct Data {
 	eventid_backoff: Arc<Map>,
 	eventid_policysigstate: Arc<Map>,
 	eventid_resolvedstate: Arc<Map>,
+	roomideventid_rejectedprev: Option<Arc<Map>>,
 	roomtseventid_prevwalk: Arc<Map>,
 }
 
@@ -114,6 +116,12 @@ impl crate::Service for Service {
 				eventid_backoff: args.db["eventid_backoff"].clone(),
 				eventid_policysigstate: args.db["eventid_policysigstate"].clone(),
 				eventid_resolvedstate: args.db["eventid_resolvedstate"].clone(),
+				// A read-only replica of an older database cannot create the cache.
+				roomideventid_rejectedprev: args
+					.db
+					.get("roomideventid_rejectedprev")
+					.ok()
+					.cloned(),
 				roomtseventid_prevwalk: args.db["roomtseventid_prevwalk"].clone(),
 			},
 			#[cfg(test)]
@@ -140,6 +148,9 @@ impl crate::Service for Service {
 	async fn clear_cache(&self) {
 		self.db.eventid_backoff.clear().await;
 		self.db.eventid_resolvedstate.clear().await;
+		if let Some(cache) = &self.db.roomideventid_rejectedprev {
+			cache.clear().await;
+		}
 	}
 
 	fn name(&self) -> &str { make_name(module_path!()) }

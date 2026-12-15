@@ -11,7 +11,9 @@ use tuwunel_core::{
 };
 use tuwunel_matrix::{
 	Event, PduEvent, StateKey,
-	room::state::resolution::{AuthCheckOutcome, FetchEvent, FetchState, auth_check},
+	room::state::resolution::{
+		AuthCheckOutcome, FetchEvent, FetchState, auth_check, auth_types_for_event,
+	},
 	room_version,
 };
 
@@ -63,13 +65,13 @@ pub(super) async fn handle_outlier_pdu(
 	// anywhere?: https://matrix.org/docs/spec/rooms/v6#canonical-json
 	// 2. Check signatures, otherwise drop
 	// 3. check content hash, redact if doesn't match
-	let pdu_json = match self
+	let (pdu_json, intact) = match self
 		.services
 		.server_keys
 		.verify_event(&pdu_json, Some(room_version))
 		.await
 	{
-		| Ok(ruma::signatures::Verified::All) => pdu_json,
+		| Ok(ruma::signatures::Verified::All) => (pdu_json, true),
 		| Ok(ruma::signatures::Verified::Signatures) => {
 			// Redact
 			debug_info!("Calculated hash does not match (redaction): {event_id}");
@@ -91,7 +93,7 @@ pub(super) async fn handle_outlier_pdu(
 				)));
 			}
 
-			pdu_json
+			(pdu_json, false)
 		},
 		| Err(e) => {
 			return Err!(Request(InvalidParam(debug_error!(
@@ -111,9 +113,6 @@ pub(super) async fn handle_outlier_pdu(
 	if !auth_events_known {
 		// 4. fetch any missing auth events doing all checks listed here starting at 1.
 		//    These are not timeline events
-		// 5. Reject "due to auth events" if can't get all the auth events or some of
-		//    the auth events are also rejected "due to auth events"
-		// NOTE: Step 5 is not applied anymore because it failed too often
 		debug!("Fetching auth events");
 		let fetch = self.fetch_auth(eval, event.auth_events());
 
@@ -126,9 +125,32 @@ pub(super) async fn handle_outlier_pdu(
 	// 6. Reject "due to auth events" if the event doesn't pass auth based on the
 	//    auth events
 	debug!("Checking based on auth events");
-	self.auth_check_by_auth_events(&event, &room_rules)
-		.await?
-		.into_result()?;
+	let outcome = match self
+		.auth_check_by_auth_events(&event, &room_rules)
+		.await
+	{
+		| Err(error) if error.is_missing() && intact => {
+			// A missing dependency alone is retryable. A duplicate or unexpected
+			// key is unavoidable if the list exceeds the selection, and a known
+			// rejected dependency is independently disqualifying.
+			if excess_auth_events(&event, &room_rules) {
+				AuthCheckOutcome::Deny(err!("More auth events than permitted state keys"))
+			} else if self.has_rejected_auth(&event).await? {
+				AuthCheckOutcome::Deny(err!("Auth events include a rejected event"))
+			} else {
+				return Err(error);
+			}
+		},
+		| result => result?,
+	};
+	if let Err(denial) = outcome.into_result() {
+		if intact && !room_rules.event_format.require_event_id {
+			self.remember_rejection(eval, &event, pdu_json)
+				.await?;
+		}
+
+		return Err(denial);
+	}
 
 	trace!("Validation successful.");
 
@@ -176,6 +198,18 @@ pub(crate) async fn auth_check_by_auth_events(
 	let dependencies = Dependencies(&auth_events);
 
 	auth_check(room_rules, event, dependencies, dependencies).await
+}
+
+fn excess_auth_events(event: &PduEvent, rules: &RoomVersionRules) -> bool {
+	auth_types_for_event(
+		event.event_type(),
+		event.sender(),
+		event.state_key(),
+		event.content(),
+		&rules.authorization,
+		false,
+	)
+	.is_ok_and(|allowed| event.auth_events().count() > allowed.len())
 }
 
 impl FetchEvent for Dependencies<'_> {

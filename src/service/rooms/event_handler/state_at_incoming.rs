@@ -48,14 +48,21 @@ where
 		.next()
 		.expect("at least one prev_event");
 
-	let Ok(prev_event_sstatehash) = self
+	let prev_event_sstatehash = match self
 		.services
 		.state
 		.pdu_shortstatehash(prev_event_id)
-		.inspect_err(|e| debug_warn!(?prev_event_id, %e, "Missing state at prev_event."))
 		.await
-	else {
-		return Ok(None);
+	{
+		| Ok(hash) => hash,
+		| Err(error) if error.is_missing() =>
+			return self
+				.state_after_rejection(incoming_pdu.room_id(), prev_event_id)
+				.await,
+		| Err(error) => {
+			debug_warn!(?prev_event_id, %error, "Missing state at prev_event.");
+			return Ok(None);
+		},
 	};
 
 	debug!(?prev_event_id, ?prev_event_sstatehash, "Resolving state at prev_event.");

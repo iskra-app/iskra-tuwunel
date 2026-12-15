@@ -4,14 +4,14 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 
 ## Counts
 
-- Test groups: 229. Passing: **87.3%**
-  - ✅ `pass`: 200
+- Test groups: 229. Passing: **87.8%**
+  - ✅ `pass`: 201
   - 🟨 `some`: 8
-  - 🟥 `fail`: 21
+  - 🟥 `fail`: 20
   - ⬛ `skip`: 0
 
-- Subtests: 637. Passing: **84.6%**
-  - ✅ `pass`: 539
+- Subtests: 640. Passing: **84.7%**
+  - ✅ `pass`: 542
   - 🟥 `fail`: 90
   - ⬛ `skip`: 8
 
@@ -89,7 +89,7 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | 4/0/0 | `InboundCanReturnMissingEvents` |
 | ✅ | – | `InboundFederationKeys` |
 | ✅ | 2/0/0 | `InboundFederationProfile` |
-| 🟥 | – | `InboundFederationRejectsEventsWithRejectedAuthEvents` |
+| ✅ | 3/0/0 | `InboundFederationRejectsEventsWithRejectedAuthEvents` |
 | ✅ | 11/0/0 | `InviteFiltering` |
 | ✅ | – | `InviteFromIgnoredUsersDoesNotAppearInSync` |
 | ✅ | – | `IsDirectFlagFederation` |

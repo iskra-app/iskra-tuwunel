@@ -217,6 +217,11 @@ impl Service {
 		debug!("Deleting all the room's sticky event rows");
 		self.services.sticky.delete_room(room_id).await;
 
+		self.services
+			.event_handler
+			.clear_rejected_prevs(room_id)
+			.await;
+
 		debug!("Deleting all the room's member counts");
 		self.services
 			.state_cache

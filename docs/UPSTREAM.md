@@ -2,6 +2,8 @@
 
 On 2026-12-13, before the first fork changes, local `main`, `origin/main` and freshly fetched `upstream/main` all resolved to **`1df609fe379e49e688a83806e296a9b2cf472b32`**. The merge base was that commit and the left/right counts were `0 0`. Use this immutable revision when reproducing the initial audit. [Upstream commit](https://github.com/matrix-construct/tuwunel/commit/1df609fe379e49e688a83806e296a9b2cf472b32) · [Iskra fork](https://github.com/iskra-app/iskra-tuwunel)
 
+On 2026-12-15 a fresh fetch found [upstream 2.1.1](https://github.com/matrix-construct/tuwunel/commit/a5cef0cbd84a516c4cc4275891abbadfd352ee6b) 153 commits beyond the common base. Its incoming handler changes PDU size validation and event attribution. The [stored Complement suite](https://github.com/matrix-construct/tuwunel/blob/a5cef0cbd84a516c4cc4275891abbadfd352ee6b/tests/complement/results.jsonl) is unchanged from the base. Keep measurements at the common base separate from the results of a future integration.
+
 ## Compare a checkout
 
 ```sh
@@ -26,5 +28,6 @@ The left count belongs to the local checkout. The right count belongs to upstrea
 | `upstream-ready` | Reject malformed hierarchy continuations and zero page sizes on the client route | Keeps the [token format](../src/service/rooms/spaces/pagination_token.rs) and permits a different positive limit on each page. The [client handler](../src/api/client/space.rs) propagates the parser's Matrix error. [HTTP regression](../src/main/tests/hierarchy_depth_first.rs) |
 | `upstream-ready` | Bound the database worker pool in the [local state fixture](../src/main/tests/state_local_build.rs) | Reuses the [smoke tests](../src/main/tests/smoke.rs) limit across 20 consecutive boots. [Reproduction](TESTING.md#native-federation-checks) |
 | `infrastructure` | [Additional client reads](../tests/complement/observe-federation.sh) in two pinned federation fixtures | An opt-in Go build overlay runs against the stock tester. The source checksums tie it to Complement `306d9d22`. [Results](TESTING.md#inbound-federation-and-rejected-events) |
+| `upstream-ready` | Recover state for a linear successor of a rejected federation event | [Cache of accepted ancestors](../src/service/rooms/event_handler/rejected_prev.rs), [storage and upgrade behavior](ARCHITECTURE.md#rejected-federation-predecessors) and [restart test](../src/main/tests/federation_rejected_prev.rs). Requires independent review before deployment. |
 
 Use `fork-specific` for deliberate Iskra behavior and `experimental` for opt-in proposals. A candidate for upstream can be reviewed or cherry-picked independently. Upstream submission is a separate maintainer decision.

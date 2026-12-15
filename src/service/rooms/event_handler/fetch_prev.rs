@@ -74,6 +74,20 @@ where
 		.any(async |event_id| !self.services.timeline.pdu_exists(event_id).await)
 		.await;
 
+	// A rejected predecessor will never become a timeline event. Its verified
+	// parent supplies the state for a linear successor during upgrade.
+	let mut parents = initial_set.clone();
+	if has_gap
+		&& let (Some(prev), None) = (parents.next(), parents.next())
+		&& self.rejected_prev(room_id, prev).await?.is_some()
+	{
+		return Ok(PrevFetch {
+			sorted: Vec::new(),
+			pdus: HashMap::new(),
+			capped: false,
+		});
+	}
+
 	let wait_ms = self
 		.services
 		.server

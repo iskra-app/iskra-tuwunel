@@ -21,7 +21,8 @@ For the full CI configuration, use the [Bake targets](development/testing/bake.m
 
 ```sh
 cargo +stable test --locked --no-default-features -p tuwunel \
-  --test auth_chain_distinct --test federation_room_event_binding --test state_local_build
+  --test auth_chain_distinct --test federation_room_event_binding --test state_local_build \
+  --test federation_prev_event_room --test federation_rejected_prev
 TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 \
   cargo +stable test --locked --no-default-features -p tuwunel_service --lib rooms::event_handler::
 ```
@@ -219,3 +220,25 @@ test "$observer_status" -eq 0
 ```
 
 The [native checks](#native-federation-checks) passed all three integration targets, including the 20 local state cases, and 83 event-handler tests. They exercise related invariants independently of the two failed Complement cases.
+
+## Measurements on 2026-12-15
+
+### Successors of rejected events
+
+On top of `6f9c4c52b`, the change introducing [rejected_prev.rs](../src/service/rooms/event_handler/rejected_prev.rs) recovers the state of a known accepted ancestor across a linear sequence of hard auth rejections. Compare the [original failures](#inbound-federation-and-rejected-events), the [Matrix rejection rule](https://spec.matrix.org/v1.19/server-server-api/#rejection) and [Synapse's association with prior state](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/storage/databases/main/events.py#L4056-L4057).
+
+Before the change, the [native regression](../src/main/tests/federation_rejected_prev.rs) failed to deliver the successor. A second case exposed a missing distinction between an unavailable auth reference and an already denied one. After the change, all five [integration targets and 83 handler tests](#native-federation-checks) passed. The fixture checks a bad signature, a changed body, an inconsistent ID, unavailable evidence and a user who joined too late. It verifies HTTP 404 for the denials, an unchanged room state and a single visible successor even after a retry. The same test closes and reopens the database in separate processes between denial and delivery. Stable Clippy for the five targets and nightly rustfmt passed.
+
+```sh
+git log -1 --diff-filter=A --format=%H -- src/service/rooms/event_handler/rejected_prev.rs
+CI=true docker/bake.sh complement-testee
+cases='^(TestInboundFederationRejectsEventsWithRejectedAuthEvents|TestCorruptedAuthChain|TestEventAuth|TestPowerLevels|TestMSC4297StateResolutionV2_1.*)$'
+complement_baseline_gate=0 complement_results_dir=target/complement-fed-verified \
+  bash docker/complement.sh "$cases"
+complement_baseline_gate=0 complement_results_dir=target/complement-rejected-full \
+  bash docker/complement.sh
+```
+
+The ARM64 testee used nightly, the test profile and all features, image `sha256:1e1d5e3993be8643b557a9a7ad6c6780c3b1f2358c75dab222f1f42f279ef859`. The [full suite](../tests/complement/results.jsonl) produced **744 pass / 118 fail / 8 skip**. It has 202 pass / 28 fail at top level and 542 pass / 90 fail / 8 skip among nested records. SHA-256 of `results.jsonl` is `88a81a958c6405aac332e2a2dc387e852098d127a7b14c29fe02e3063f09c842`.
+
+The only changed group was `TestInboundFederationRejectsEventsWithRejectedAuthEvents`. The regular message reached sync and the peer's three event lookups all returned 404. Those three checks now run to completion, increasing the row count from 867 to 870. The separate v10 `TestCorruptedAuthChain` still receives an early per-event error. Independent review remains open for [production use](SECURITY.md#hard-rejection-and-missing-evidence).

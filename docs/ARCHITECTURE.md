@@ -19,6 +19,14 @@ A local send enters the client API and builds an event against the room state. A
 
 Classic sync builds joined, invited and left room responses relative to a position. Simplified Sliding Sync adds list selection, required state, room subscriptions and extensions. The sync service watches changes that should wake long polls. A change to a room projection should be checked on the first response, on a later response and after a client resumes with an old position. [Classic sync](../src/api/client/sync/v3) · [Sliding Sync](../src/api/client/sync/v5) · [Watchers](../src/service/sync/watch.rs)
 
+### Rejected federation predecessors
+
+The [incoming handler](../src/service/rooms/event_handler/handle_outlier_pdu.rs) distinguishes an authorization denial from an unavailable dependency. For a signed event with a matching content hash, the number of named auth events can itself prove denial. More entries than the room version's [allowed state keys](../src/matrix/room/state/resolution/event_auth/auth_types.rs) imply a duplicate or an unexpected key. A previously established rejection of a named auth event also requires denial. A missing entry alone leaves the check unresolved.
+
+The [predecessor cache](../src/service/rooms/event_handler/rejected_prev.rs) handles linear chains with reference-hash event IDs. After a denial at the first authorization step, it checks the event ID against the signed object and records only `(room, rejected ID) → accepted ancestor ID`. The ancestor must belong to this room and have a timeline entry and a state snapshot. Consecutive denials carry the same ancestor forward, so looking it up requires no recursive walk. The optional RocksDB family `roomideventid_rejectedprev` uses the 64 MiB FIFO cache profile with a seven-day compaction TTL. A writable boot creates it on older databases. A read-only opening without the family treats it as empty. Room purge and cache clearing remove entries.
+
+On a hit, the [single-predecessor path](../src/service/rooms/event_handler/state_at_incoming.rs) reads the accepted ancestor again, reconstructs the state after it and checks the create event. The successor keeps its signed references and passes through normal positional and current-state authorization. A miss follows normal history recovery. The cache holds no event content, grants no access to an event and creates no timeline, outlier, forward-extremity or authoritative state row for the denial. A soft failure still has its own state row. Multiple predecessors and rejections during positional checks follow the existing resolution paths.
+
 ## Operational boundaries
 
 - Native credentials, UIA, external identity providers, the native OAuth issuer and MAS provisioning have different token and session owners. Configuration determines which flows discovery advertises. [Authentication guide](authentication.md) · [Feature discovery](../src/api/client/versions.rs)
