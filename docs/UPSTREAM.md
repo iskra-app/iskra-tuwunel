@@ -111,3 +111,7 @@ The [combined service operation](../src/service/users/keys.rs) shares one lock b
 ### Capacity and observable counts
 
 Iskra retains Tuwunel's [per-device limit](../src/core/config/encryption.rs) across algorithms, including the existing ID-ordered input window and the policy of evicting older rows. [MSC4225](https://github.com/matrix-org/matrix-spec-proposals/pull/4225) specifies claim order across uploads. The capacity policy is local. [Synapse](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/handlers/e2e_keys.py#L1006-L1027) can reject an upload over its per-algorithm threshold. Our [test](TESTING.md#key-counts-at-capacity) requires an accurate count for the actual retained keys. In a future merge, keep removals in the same batch as insertions and the sync mark.
+
+### Matrix Rust SDK driver
+
+The [optional client package](../tests/sdk-swift/Package.swift) depends on the [Apache-2.0 Swift bindings](https://github.com/matrix-org/matrix-rust-components-swift/blob/462ae1a446cd3294158c8353468a6d6fe66c71d9/LICENSE) at release 26.08.11. The pin matches the version used by Iskra. SwiftPM supplies the published FFI binary so the [cold start test](TESTING.md#matrix-rust-sdk-cold-start) exercises the client's crypto and sync implementation. No SDK code is vendored or linked into the homeserver. The native test harness remains optional and does not change Complement's baseline.

@@ -1,0 +1,14 @@
+{
+  "originHash" : "645608ce39c32f549181a3bf052c9d6cec3b9a58c1b3a9c7fd45aff9c8ec1d7c",
+  "pins" : [
+    {
+      "identity" : "matrix-rust-components-swift",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/matrix-org/matrix-rust-components-swift.git",
+      "state" : {
+        "revision" : "462ae1a446cd3294158c8353468a6d6fe66c71d9"
+      }
+    }
+  ],
+  "version" : 3
+}

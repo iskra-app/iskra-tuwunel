@@ -802,3 +802,19 @@ TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1 nice -
 ```
 
 The command selected and passed exactly one test on macOS. Replacing the target and filter with `--lib -- args::tests:: --test-threads=1` passed 21 tests, including a subprocess checking the filter handling.
+
+### Matrix Rust SDK cold start
+
+Run [the optional macOS check](../tests/sdk-swift/run.sh) from the repository root with Swift 6, macOS 14 or newer and the native server build prerequisites.
+
+```sh
+tests/sdk-swift/run.sh
+```
+
+[SwiftPM](../tests/sdk-swift/Package.swift) pins the [Matrix Rust SDK bindings](https://github.com/matrix-org/matrix-rust-components-swift/tree/462ae1a446cd3294158c8353468a6d6fe66c71d9) used by Iskra. The [release](https://github.com/matrix-org/matrix-rust-components-swift/releases/tag/26.08.11) archive SHA-256 is `6d6ca99429491c50b6ba5138e640cf51087bb2a48c8a10213efed7709219ef72`. SwiftPM verifies it against the upstream manifest. The test package is independent of the app. At the time of this run the macOS FFI library in the SwiftPM artifact matched the one used by the local client build byte for byte.
+
+The [Rust fixture](../src/main/tests/sdk_swift.rs) provisions two users on a new loopback listener. The [first process](../tests/sdk-swift/Sources/SDKTest/SDKTest.swift) signs in both accounts, discovers native [Sliding Sync](https://github.com/matrix-org/matrix-spec-proposals/pull/4186), invites the second account to a private encrypted room and joins it. It checks the raw server response for Megolm ciphertext and absence of the random plaintext, then compares the recipient's decrypted text and sender. A second message goes out with the receiver's sync stopped.
+
+A fresh process opens the same encrypted stores with separate cache paths, restores both device IDs, and requires the missed message in the recipient's room preview before requesting history by ID. It decrypts the original message and sends an encrypted reply in the other direction. Both clients log out. The fixture caps each process at 120 seconds. Failures report the phase and the numeric exit code from `Check`. Running the full test binary without `--ignored` skips this optional check.
+
+On macOS with the `f16d2c9c8` test server, the script passed in 3.99 s of test time. The server used the native test profile without default features and the SDK used SwiftPM debug. Five additional runs of the same two binaries with `TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1` passed with fresh accounts and stores in 2.48, 2.48, 2.04, 2.51 and 2.47 s. These durations include boot and shutdown. The same driver also passed when linked directly with the SDK objects from the local Iskra build. This covers two SDK clients on one Mac. It does not exercise iOS provisioning, notification delivery, or recovery on a device with no previous store.

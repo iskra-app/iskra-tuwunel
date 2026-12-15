@@ -93,3 +93,7 @@ Review key selection, state changes on first use, recovery of damaged storage an
 A [single claim](../src/service/users/keys.rs) holds the same per-device lock from the scan through selection and any usage update. Release between reads would allow a waiting refill to change both the reason to use a fallback and the key returned. The lock protects only local storage. Remote requests run outside it.
 
 The [device limit](../src/core/config/encryption.rs) covers all one-time key algorithms together. New uploads stage excess deletions in the insertion batch. A count read can trim an oversized pool from a previous configuration only after another complete scan under the device's pool lock. It cannot prune a read-only copy. The normal read path keeps a single index scan. Include recovery from unusually large old pools when reviewing memory and lock duration.
+
+### SDK client fixture
+
+The [cold start test](TESTING.md#matrix-rust-sdk-cold-start) runs an explicitly selected local test executable on macOS. Run only a trusted build. The driver accepts a numeric port and constructs a loopback URL. Both accounts, the passphrase and message bodies are disposable. The SDK's session delegate keeps state in memory. The test runner pipes the checkpoint directly between client processes, captures no SDK diagnostics, and removes its private scratch directory on completion. It requires no app entitlements, Keychain access or real accounts. Forced termination of the test runner can leave a temporary store behind.
