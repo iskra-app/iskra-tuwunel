@@ -23,11 +23,8 @@ run="${1:-$default_complement_run}"
 
 skip=""
 skip="${skip}TestThreadReceiptsInSyncMSC4102"
-skip="${skip}|TestToDeviceMessagesOverFederation/stopped_server"
 skip="${skip}|TestRestrictedRoomsRemoteJoinFailOver"
 skip="${skip}|TestRestrictedRoomsRemoteJoinFailOverInMSC3787Room"
-skip="${skip}|TestToDeviceMessagesOverFederation/interrupted_connectivity"
-skip="${skip}|TestDeviceListsUpdateOverFederation/stopped_server"
 skip="${skip}|TestJumpToDateEndpoint/parallel/federation"
 skip="${skip}|TestJumpToDateEndpoint/parallel/should_find_next_event_topologically"
 if [[ -v complement_skip ]]; then

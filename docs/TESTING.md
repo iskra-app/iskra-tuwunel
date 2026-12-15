@@ -359,3 +359,27 @@ The first version queued the update asynchronously. The initial peer test passed
 With `complement_skip=''` on those three groups, the separately excluded `TestDeviceListsUpdateOverFederation/stopped_server` timed out at line 164. The receiving client read 12 sync responses over 50 seconds. Delivery retries from the restarted sender logged DNS lookup failures for the stopped peer. This extra run (4 pass / 2 fail including the parent) is outside the standard baseline.
 
 The standard full run on 2026-12-15 (`complement_results_dir=target/complement-join-full`, ARM64 Linux, same image and skips as the preceding standard run) recorded 751 pass / 111 fail / 8 skip. Only `TestDeviceListsUpdateOverFederationOnRoomJoin` changed, from fail to pass. That gives 205 pass / 25 fail for top-level rows and 546 pass / 86 fail / 8 skip for subtests. Of 229 distinct group names, 204 passed (89.1%), six were mixed and 19 failed. The SHA-256 of `results.jsonl` was `2492d574f1c6ef7ccfc00f2923148923580d5eae033d1b681034c97e4a1e2cd9`.
+
+### Federation delivery across restarts
+
+Two [device-list scenarios](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/federation_device_list_update_test.go#L58-L166) and [to-device delivery](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/federation_to_device_test.go#L18-L113) stop the receiving server. The double restart starts the sender first. Docker temporarily removes the stopped container's name. With the [normal three-day negative DNS minimum](../src/core/config/network.rs), a lookup in that interval can outlive the entire 30 or 50 second test. The sender in the failed fork run retried its active transaction but still could not resolve `hs2`. [The upstream exclusion](https://github.com/matrix-construct/tuwunel/commit/104c3c875) records the intermittent restart race.
+
+On 2026-12-15 at `e7c99dbd9`, the unchanged stopped-server device-list test timed out on both the [published control](#published-upstream-control) and the nightly fork. With just the negative minimum set to zero, it passed on both. Disabling the cache entirely also passed on the fork. The first to-device run on the old fixture passed good and interrupted connectivity and timed out after the double restart. With just the negative minimum changed, both entire groups passed twice (8/8 each). The effect depends on when the first DNS lookup races the restart.
+
+For the comparison, use the [disposable tester](#state-across-a-history-gap) without copying in a new test file. Set `-e COMPLEMENT_SHARE_ENV_PREFIX=ISKRA_TEST_HS_` on the tester and pass each setting as `-e ISKRA_TEST_HS_TUWUNEL_DNS_MIN_TTL_NXDOMAIN=0` or `-e ISKRA_TEST_HS_TUWUNEL_DNS_CACHE_ENTRIES=0`. Use `-run='^TestDeviceListsUpdateOverFederation$/^stopped_server$'` for the isolated case. Build the old image from the commit above for its original defaults.
+
+The [fixture](../docker/Dockerfile.complement) keeps caching enabled and honors the resolver's negative TTL. Its first transient retry uses a five-second grace. The [sender](../src/service/sending/sender/wake.rs) can add almost another grace period of jitter. The previous 15-second setting allowed up to 29 seconds against a 30-second to-device timeout. The [Matrix transaction contract](https://spec.matrix.org/v1.19/server-server-api/#transactions) requires retrying pending transactions. [Synapse](https://element-hq.github.io/synapse/latest/usage/configuration/config_documentation.html#federation) also separates destination backoff from individual requests. These tests check eventual delivery, without measuring transaction ID reuse. Server defaults, queue persistence, test timeouts and assertions are unchanged.
+
+```sh
+CI=true docker/bake.sh complement-testee
+for run in first second third; do
+  complement_baseline_gate=0 complement_results_dir="target/complement-dns-$run" \
+    bash docker/complement.sh '^(TestToDeviceMessagesOverFederation|TestDeviceListsUpdateOverFederation)$'
+done
+complement_baseline_gate=0 complement_results_dir=target/complement-dns-full \
+  bash docker/complement.sh
+```
+
+All three focused runs passed all eight rows with identical files (`ce0547ccda1a832ed36685ac3378e9aefe8acac399fba9608e104406c315fafa`). Each used the ARM64 Linux nightly all-features testee with manifest `ad6afc81dbc307cdb1ef43fda82485247edebd8e801275ace8f51d5b30a063c3`. All three newly included checks also passed in the full run. During concurrent native compilation, `TestMSC4297StateResolutionV2_1_starts_from_empty_set` stopped at `v12_test.go:1096` with HTTP 408 after 240.14 seconds. The failure preceded the final state assertion. The resulting 753 pass / 112 fail / 8 skip file (`bc1f46c2a4a5274cbf958fbb173924ac64e91419dcb0f81d900e55c4f5a6d640`) was excluded from the reference results.
+
+Without concurrent compilation the same image passed all nine rows for `^(TestMSC4297StateResolutionV2_1_starts_from_empty_set|TestDeviceListsUpdateOverFederation|TestToDeviceMessagesOverFederation)$`. A second full run (`target/complement-dns-clean`) gave 754 pass / 111 fail / 8 skip. Comparing multisets of (test name, outcome) retained all 870 earlier rows and added three passes. Top-level results stayed at 205 pass / 25 fail. Of 643 subtests, 549 passed, 86 failed and eight were skipped. The three additions are new coverage. The number of fully passing groups stayed at 204 of 229. SHA-256 of `results.jsonl` was `3723bc904412c93e0c277f4ffcaa6df3d9d8ce8cdfe1b36453aa75236ee8d96a`.
