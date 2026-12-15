@@ -23,3 +23,9 @@ The [regression](../src/main/tests/federation_rejected_prev.rs) distinguishes mi
 The [state fallback](../src/service/rooms/event_handler/fetch_state.rs) requires the full set of distinct IDs the peer lists in `pdu_ids`. An event with an unavailable auth dependency can leave a gap even when other state events and the original create event are available. An unresolved snapshot stops the upgrade before positional authorization, keeping the incoming event off the timeline. Independently verified outliers can remain stored for a future retry.
 
 Equality with the advertised set cannot prove that the peer disclosed every state key. The server follows each event's auth references through the existing fetcher. A peer's `auth_chain_ids` list alone grants no authority. The [v10 fixture](TESTING.md#state-across-a-history-gap) exercises a missing dependency and a complete control. Review the availability tradeoff and event admission independently before deploying.
+
+### Device-list visibility
+
+Device changes identify users even without any key material. For [key changes](../src/api/client/keys/get_key_changes.rs), the requester's own updates remain visible. Another user's updates require current shared membership. A room's change log can include users who left before the requester arrived.
+
+The [departure calculation](../src/service/users/device_lists.rs) checks the requester's prior join and encryption in the selected room snapshot. Only joined peers from that snapshot can become candidates. A subsequent join after the requester left, an unaccepted invitation and a plaintext room cannot supply a new candidate. The endpoint excludes forgotten rooms and skips unavailable source snapshots. Missing historical data can make recovery incomplete. The server retains no additional key or membership data for this computation. Review visibility and the cost of large departures before production deployment.

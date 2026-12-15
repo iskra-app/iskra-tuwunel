@@ -2,6 +2,7 @@ mod browser_session;
 mod create;
 mod dehydrated_device;
 pub mod device;
+mod device_lists;
 mod invite_filter;
 mod keys;
 mod ldap;

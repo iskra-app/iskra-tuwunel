@@ -31,6 +31,12 @@ On a hit, the [single-predecessor path](../src/service/rooms/event_handler/state
 
 When local resolution cannot reconstruct the preceding snapshot, [state assembly](../src/service/rooms/event_handler/fetch_state.rs) requests the peer's state IDs. The shared [auth fetcher](../src/service/rooms/event_handler/fetch_auth.rs) may return an unordered subset. Assembly therefore compares its results with the distinct advertised IDs before interning state keys. Missing dependencies defer the upgrade. Duplicate copies of one ID collapse to one request, while two different events for the same key still invalidate the snapshot. See the [security boundary](SECURITY.md#state-fetched-across-a-history-gap).
 
+### Device tracking after an interval offline
+
+The [key changes route](../src/api/client/keys/get_key_changes.rs) reads the user and room change streams for `(from, to]` and checks current sharing once per distinct peer. The [users service](../src/service/users/device_lists.rs) computes departures from the existing timeline snapshots and the requesting user's retained memberships. It needs no new database rows. A departure affects peers who shared an encrypted room at the start. In a retained room, only replaced or removed state entries can lose a join.
+
+The end of the interval matters across rooms. A second shared encrypted room keeps the peer tracked. Where its state still matches the requested position, the membership index answers that check. If the room has moved on, the service uses its historical snapshot. A profile update that replaces a join with a join therefore leaves tracking intact. The query visits the requester's joined and retained left rooms. Enumerating all members is confined to rooms the requester stopped sharing. See [coverage and scope](TESTING.md#device-tracking-between-two-sync-tokens).
+
 ## Operational boundaries
 
 - Native credentials, UIA, external identity providers, the native OAuth issuer and MAS provisioning have different token and session owners. Configuration determines which flows discovery advertises. [Authentication guide](authentication.md) · [Feature discovery](../src/api/client/versions.rs)

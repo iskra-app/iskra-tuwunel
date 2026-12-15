@@ -272,3 +272,20 @@ docker run --pull=never --rm -i --network=host \
 In the change adding the test (`git log -1 --diff-filter=A --format=%H -- tests/complement/federation_state_test.go`), both cases passed on the ARM64 nightly all-features test image `sha256:ce1dc17af87766977591ff2987cf7028c0f377f83c3d568ffbc1ff21d045adc0`. The incomplete case returned a per-event error, preserved the original member ID and delivered only the independent message. The complete case delivered both messages. The locked [native handler tests](#native-federation-checks) passed all 84 cases, including recovery when a missing ID becomes available. Nightly rustfmt, gofmt and `cargo +stable clippy --locked --profile test --no-default-features -p tuwunel_service --lib --tests` passed.
 
 The [full run](#successors-of-rejected-events) with `complement_results_dir=target/complement-state-ids-full` yielded the same SHA-256 and all 870 results as `528761bf6` (744 pass / 118 fail / 8 skip). The original `TestCorruptedAuthChain` failure remains visible.
+
+### Device tracking between two sync tokens
+
+The [client route](../src/api/client/keys/get_key_changes.rs) always returned an empty `left` at `89443c4ea`. The [native HTTP fixture](../src/main/tests/device_list_departures.rs) failed after the second departure. The [separate Complement case](../tests/complement/device_departures_test.go) reproduced the missing user on the published control and `89443c4ea`, on a single server and across two servers. Each side recovered its own tokens. Each checked the first departure, the last departure, both departures together and an empty interval.
+
+Run the [disposable tester command](#state-across-a-history-gap) with `-run="^TestIskraKeyChanges$"` and input `tests/complement/device_departures_test.go`. Use the same image and gateway for both subtests. The native case also covers a ban, rejoining, an invitation declined without joining, membership after departure, a plaintext room and a real update to the device change stream.
+
+```sh
+cargo +stable test --locked --no-default-features -p tuwunel --test device_list_departures
+cargo +stable clippy --locked --profile test --no-default-features -p tuwunel --test device_list_departures
+```
+
+The first revision of `src/service/users/device_lists.rs` passed both subtests, covering 16 interval reads on the all-features Linux ARM64 testee (manifest `724fe150ddab6c31702cb5f5632d0399ad10814d016882d48377ac183e8d528a`). Identify the commit with `git log -1 --diff-filter=A --format=%H -- src/service/users/device_lists.rs`. On macOS the native test and the `sync_join_detection`, `sync_lazy_members_device_lists`, `sync_v5_device_extensions` and `device_list_change_record` targets passed. The fixture also rejects an unrelated former member's device update from before the caller joined and preserves the caller's own updates after leaving.
+
+The stock runner with `'^(TestDeviceListUpdates|TestDeviceManagement|TestUploadKeyIdempotency)$'` gave 17 passing rows and three failures. Both leave cases in the separate sync path and their parent still failed. The additional case above runs independently of the baseline.
+
+[Matrix](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv3keyschanges) distinguishes changes to keys from the end of encrypted-room sharing. [Synapse](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/rest/client/keys.py#L378-L404) computes changes from the earlier position through the present. The fork uses both ends of the requested interval. A later departure from the second room must leave a repeated query for the first interval unchanged.
