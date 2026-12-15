@@ -29,6 +29,11 @@ use crate::{
 
 const UNREADABLE: &[u8] = b"bad";
 
+fn assert_allocation_error<T: Debug>(result: Result<T>) {
+	let error = result.expect_err("a failed allocation must return an error");
+	assert!(!error.is_missing(), "a failure must be distinguishable from an absent row");
+}
+
 /// Read-only services may reuse existing numbers but cannot allocate
 /// missing ones. Even dispatching a number would require writing the counter.
 #[tokio::test]
@@ -69,36 +74,30 @@ async fn read_only_misses_do_not_dispatch_identifiers() -> Result {
 		short.get_shortstatekey(&kind, "").await?
 	);
 
-	assert!(
-		short
-			.get_or_create_shorteventid(missing)
-			.await
-			.is_err()
-	);
-	assert!(
+	assert_allocation_error(short.get_or_create_shorteventid(missing).await);
+	assert_allocation_error(
 		short
 			.get_or_create_shortroomid(room_id!("!absent:localhost"))
-			.await
-			.is_err()
+			.await,
 	);
-	assert!(
+	assert_allocation_error(
 		short
 			.get_or_create_shortstatekey(&kind, "absent")
-			.await
-			.is_err()
+			.await,
 	);
 	let digest = calculate_hash(once("absent"));
-	assert!(
+	assert_allocation_error(
 		short
 			.get_or_create_shortstatehash(&digest, |_, _| Ok(()))
-			.await
-			.is_err()
+			.await,
 	);
 	let batch = short
 		.multi_get_or_create_shorteventid([missing, event].into_iter())
 		.collect::<Vec<_>>()
 		.await;
-	assert!(matches!(&batch[..], [Err(_), Ok(id)] if *id == valid));
+	assert!(
+		matches!(batch.as_slice(), [Err(error), Ok(id)] if !error.is_missing() && *id == valid)
+	);
 	assert_eq!(services.globals.pending_count(), counter);
 	Ok(())
 }
@@ -233,7 +232,9 @@ async fn malformed_batched_event_preserves_neighbors() -> Result {
 			.collect::<Vec<_>>()
 			.await;
 
-		assert!(matches!(&batch[..], [Ok(a), Err(_), Ok(b)] if *a == valid && *b == valid));
+		assert!(
+			matches!(batch.as_slice(), [Ok(a), Err(error), Ok(b)] if !error.is_missing() && *a == valid && *b == valid)
+		);
 		assert_eq!(mappings.get(event).await?.as_ref(), bytes);
 		assert_eq!(services.globals.current_count(), count);
 	}
@@ -245,7 +246,7 @@ async fn malformed_batched_event_preserves_neighbors() -> Result {
 		.collect::<Vec<_>>()
 		.await;
 
-	assert!(matches!(&recovered[..], [Ok(id)] if *id == saved));
+	assert!(matches!(recovered.as_slice(), [Ok(id)] if *id == saved));
 	assert_eq!(services.globals.current_count(), count);
 	Ok(())
 }
@@ -271,29 +272,13 @@ async fn malformed_scalar_ids_do_not_use_a_valid_prefix() -> Result {
 		services.db["statekey_shortstatekey"].put_raw((&kind, ""), bytes);
 		services.db["statehash_shortstatehash"].insert(&digest, bytes);
 
-		assert!(
-			short
-				.get_or_create_shorteventid(event)
-				.await
-				.is_err()
-		);
-		assert!(
-			short
-				.get_or_create_shortroomid(room)
-				.await
-				.is_err()
-		);
-		assert!(
-			short
-				.get_or_create_shortstatekey(&kind, "")
-				.await
-				.is_err()
-		);
-		assert!(
+		assert_allocation_error(short.get_or_create_shorteventid(event).await);
+		assert_allocation_error(short.get_or_create_shortroomid(room).await);
+		assert_allocation_error(short.get_or_create_shortstatekey(&kind, "").await);
+		assert_allocation_error(
 			short
 				.get_or_create_shortstatehash(&digest, |_, _| Ok(()))
-				.await
-				.is_err()
+				.await,
 		);
 		assert_eq!(services.globals.current_count(), count);
 	}

@@ -99,7 +99,7 @@ fn allocate_id(&self) -> Result<crate::globals::Permit> {
 }
 
 /// Forward values contain exactly one big-endian number, with no trailing fields.
-fn decode_id(row: Handle<'_>) -> Result<ShortId> { u64_from_bytes(&row) }
+fn decode_id(read: Result<Handle<'_>>) -> Result<ShortId> { u64_from_bytes(read?.as_ref()) }
 
 /// Resolves an event ID to its compact identifier, allocating only when its mapping is missing.
 ///
@@ -160,7 +160,7 @@ where
 
 /// Decodes a batched mapping read, where only a missing mapping reads as `None`.
 fn stored_shorteventid(read: Result<Handle<'_>>) -> Result<Option<ShortEventId>> {
-	read.and_then(decode_id).present()
+	decode_id(read).present()
 }
 
 #[implement(Service)]
@@ -190,11 +190,7 @@ async fn create_shorteventid(&self, event_id: &EventId) -> Result<ShortEventId> 
 /// Missing or malformed mappings are returned as database errors.
 #[implement(Service)]
 pub async fn get_shorteventid(&self, event_id: &EventId) -> Result<ShortEventId> {
-	self.db
-		.eventid_shorteventid
-		.get(event_id)
-		.await
-		.and_then(decode_id)
+	decode_id(self.db.eventid_shorteventid.get(event_id).await)
 }
 
 /// Resolves a state event type and key, allocating an identifier only when its mapping is missing.
@@ -266,11 +262,7 @@ pub async fn get_shortstatekey(
 	state_key: &str,
 ) -> Result<ShortStateKey> {
 	let key = (event_type, state_key);
-	self.db
-		.statekey_shortstatekey
-		.qry(&key)
-		.await
-		.and_then(decode_id)
+	decode_id(self.db.statekey_shortstatekey.qry(&key).await)
 }
 
 /// Resolves a compact event identifier through the reverse mapping.
@@ -427,11 +419,12 @@ where
 /// Missing or malformed mappings are returned as database errors.
 #[implement(Service)]
 pub async fn get_shortstatehash(&self, state_hash: &Digest) -> Result<ShortStateHash> {
-	self.db
-		.statehash_shortstatehash
-		.get(state_hash)
-		.await
-		.and_then(decode_id)
+	decode_id(
+		self.db
+			.statehash_shortstatehash
+			.get(state_hash)
+			.await,
+	)
 }
 
 /// Resolves a room ID to its existing compact identifier.
@@ -439,11 +432,7 @@ pub async fn get_shortstatehash(&self, state_hash: &Digest) -> Result<ShortState
 /// Missing or malformed mappings are returned as database errors.
 #[implement(Service)]
 pub async fn get_shortroomid(&self, room_id: &RoomId) -> Result<ShortRoomId> {
-	self.db
-		.roomid_shortroomid
-		.get(room_id)
-		.await
-		.and_then(decode_id)
+	decode_id(self.db.roomid_shortroomid.get(room_id).await)
 }
 
 /// Resolves a compact room identifier by scanning the forward mapping.
