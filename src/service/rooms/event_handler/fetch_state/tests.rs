@@ -5,7 +5,13 @@ use ruma::{
 use serde_json::{from_str, from_value, json};
 use tuwunel_core::{Error, Result, config::Figment};
 
-use super::{super::eval::Eval, StateIdsResponse, distinct, room_state_key};
+use super::{
+	super::{
+		backoff::{Context, Disposition},
+		eval::Eval,
+	},
+	StateIdsResponse, distinct, room_state_key,
+};
 use crate::test_utils::{fixture, pdu_json, with_state_key};
 
 #[test]
@@ -42,6 +48,74 @@ fn a_fetched_state_key_is_scoped_to_its_room() -> Result {
 	assert_eq!(room_state_key(&pdu, room)?, "");
 	room_state_key(&pdu, room_id!("!two:example.com"))
 		.expect_err("a state key cannot be taken from another room");
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn every_named_state_event_must_be_available_under_its_own_id() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let handler = &services.event_handler;
+	let room_id = room_id!("!incomplete:localhost");
+	let sender = user_id!("@bob:localhost");
+	let create = event_id!("$create");
+	let joined = event_id!("$joined");
+	let topic = event_id!("$topic");
+	let eval = Eval {
+		origin: sender.server_name(),
+		room_id,
+		event_id: event_id!("$incoming"),
+		room_version: &RoomVersionId::V10,
+		create_event_id: create,
+		recursion_level: 0,
+		auth_events_known: false,
+	};
+
+	let store = |id: &EventId, stored: &EventId, kind: &str, key: &str, content| -> Result {
+		let event = pdu_json(stored, room_id, sender, kind, &content);
+		services
+			.timeline
+			.add_pdu_outlier(id, &from_value(with_state_key(event, key))?);
+		Ok(())
+	};
+	store(create, create, "m.room.create", "", json!({ "creator": sender }))?;
+	store(
+		joined,
+		joined,
+		"m.room.member",
+		sender.as_str(),
+		json!({ "membership": "join" }),
+	)?;
+	let assemble = async || {
+		let ids = [topic, joined, create, topic].map(ToOwned::to_owned);
+		handler
+			.assemble_state(ids.into(), eval, eval.origin)
+			.await
+	};
+
+	// A temporary fetch failure leaves only the create and member available.
+	handler.record_outcome(Context::Fetch, topic, Disposition::Transient);
+	let missing = assemble()
+		.await
+		.expect_err("an incomplete snapshot cannot be resolved");
+	assert!(missing.is_missing(), "{missing}");
+
+	let content = json!({ "topic": "First topic" });
+	store(topic, event_id!("$other"), "m.room.topic", "", content.clone())?;
+	assemble()
+		.await
+		.expect_err("an unrelated event cannot fill the gap");
+
+	store(topic, topic, "m.room.topic", "", content)?;
+	let state = assemble().await?;
+	assert_eq!(state.len(), 3);
+	for id in [create, joined, topic] {
+		assert!(state.values().any(|value| value == id));
+	}
 
 	Ok(())
 }

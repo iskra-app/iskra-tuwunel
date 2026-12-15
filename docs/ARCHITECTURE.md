@@ -27,6 +27,10 @@ The [predecessor cache](../src/service/rooms/event_handler/rejected_prev.rs) han
 
 On a hit, the [single-predecessor path](../src/service/rooms/event_handler/state_at_incoming.rs) reads the accepted ancestor again, reconstructs the state after it and checks the create event. The successor keeps its signed references and passes through normal positional and current-state authorization. A miss follows normal history recovery. The cache holds no event content, grants no access to an event and creates no timeline, outlier, forward-extremity or authoritative state row for the denial. A soft failure still has its own state row. Multiple predecessors and rejections during positional checks follow the existing resolution paths.
 
+### Recovering state from a peer
+
+When local resolution cannot reconstruct the preceding snapshot, [state assembly](../src/service/rooms/event_handler/fetch_state.rs) requests the peer's state IDs. The shared [auth fetcher](../src/service/rooms/event_handler/fetch_auth.rs) may return an unordered subset. Assembly therefore compares its results with the distinct advertised IDs before interning state keys. Missing dependencies defer the upgrade. Duplicate copies of one ID collapse to one request, while two different events for the same key still invalidate the snapshot. See the [security boundary](SECURITY.md#state-fetched-across-a-history-gap).
+
 ## Operational boundaries
 
 - Native credentials, UIA, external identity providers, the native OAuth issuer and MAS provisioning have different token and session owners. Configuration determines which flows discovery advertises. [Authentication guide](authentication.md) · [Feature discovery](../src/api/client/versions.rs)

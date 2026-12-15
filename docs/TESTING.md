@@ -242,3 +242,33 @@ complement_baseline_gate=0 complement_results_dir=target/complement-rejected-ful
 The ARM64 testee used nightly, the test profile and all features, image `sha256:1e1d5e3993be8643b557a9a7ad6c6780c3b1f2358c75dab222f1f42f279ef859`. The [full suite](../tests/complement/results.jsonl) produced **744 pass / 118 fail / 8 skip**. It has 202 pass / 28 fail at top level and 542 pass / 90 fail / 8 skip among nested records. SHA-256 of `results.jsonl` is `88a81a958c6405aac332e2a2dc387e852098d127a7b14c29fe02e3063f09c842`.
 
 The only changed group was `TestInboundFederationRejectsEventsWithRejectedAuthEvents`. The regular message reached sync and the peer's three event lookups all returned 404. Those three checks now run to completion, increasing the row count from 867 to 870. The separate v10 `TestCorruptedAuthChain` still receives an early per-event error. Independent review remains open for [production use](SECURITY.md#hard-rejection-and-missing-evidence).
+
+### State across a history gap
+
+The [v10 test](../tests/complement/federation_state_test.go) uses one local client and two users on the same Complement peer. One peer user updates their profile twice. The other sends a message whose own auth references are available. A gap in its history requires a [state_ids](https://spec.matrix.org/v1.19/server-server-api/#get_matrixfederationv1state_idsroomid) request. The test verifies requests for the snapshot, the second profile and its dependency. Only the availability of the first profile change varies between runs. The test also sends an independent message with known history and inspects the local client's sync and membership.
+
+On the published control `1df609fe3` and the fork at `528761bf6`, the peer received success and the client saw both messages even when the first profile was unavailable. The [native regression](../src/service/rooms/event_handler/fetch_state/tests.rs) reproduced the cause. The fetch returned only the create and member events. State assembly used that subset even though a topic was also listed.
+
+The [recovery path](../src/service/rooms/event_handler/fetch_state.rs) now requires one verified result per distinct advertised state ID. It compares sorted borrowed IDs, releases both lists before building the map and retains the original checks for the room, create event and conflicting keys. The extra work is one sort of references during federation fallback. It adds no network requests or persistent data. A peer can still omit IDs from its answer entirely. [Synapse's missing-predecessor recovery](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/handlers/federation_event.py#L1498-L1539) can continue with a warning if it has the predecessor but lacks some state. This fork defers admission when a named state event is unavailable, at a possible cost in delivery time.
+
+Use the [dedicated Docker daemon](#published-upstream-control) and callback settings. The command adds a separate Go test to a disposable tester. Set `COMPLEMENT_BASE_IMAGE` to the [published control](#reproduction) to repeat the original failure. The added test stays separate from the pinned suite and its counters.
+
+```sh
+suffix="debian--testing-slim--$sys_target"
+export COMPLEMENT_BASE_IMAGE="complement-testee--test--nightly--$rust_target--all--$suffix"
+docker run --pull=never --rm -i --network=host \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -e COMPLEMENT_HOSTNAME_RUNNING_COMPLEMENT -e COMPLEMENT_TESTEE_CAP_ADD=SYS_NICE \
+  -e COMPLEMENT_BASE_IMAGE -e COMPLEMENT_RUN_ID="iskra${RANDOM}" \
+  --entrypoint=/bin/bash "complement-tester--$suffix" -euo pipefail -c '
+    cd /usr/src/complement
+    cat > tests/iskra_test.go
+    go test -json -parallel=1 -count=1 -timeout=3m -tags=conduwuit_blacklist \
+      -run="^TestIskraFetchedState$" ./tests |
+      jq -r "select(.Test and (.Action == \"pass\" or .Action == \"fail\" or .Action == \"skip\")) | [.Test,.Action] | @tsv"
+  ' < tests/complement/federation_state_test.go
+```
+
+In the change adding the test (`git log -1 --diff-filter=A --format=%H -- tests/complement/federation_state_test.go`), both cases passed on the ARM64 nightly all-features test image `sha256:ce1dc17af87766977591ff2987cf7028c0f377f83c3d568ffbc1ff21d045adc0`. The incomplete case returned a per-event error, preserved the original member ID and delivered only the independent message. The complete case delivered both messages. The locked [native handler tests](#native-federation-checks) passed all 84 cases, including recovery when a missing ID becomes available. Nightly rustfmt, gofmt and `cargo +stable clippy --locked --profile test --no-default-features -p tuwunel_service --lib --tests` passed.
+
+The [full run](#successors-of-rejected-events) with `complement_results_dir=target/complement-state-ids-full` yielded the same SHA-256 and all 870 results as `528761bf6` (744 pass / 118 fail / 8 skip). The original `TestCorruptedAuthChain` failure remains visible.

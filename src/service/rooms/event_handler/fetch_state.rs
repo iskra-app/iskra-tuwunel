@@ -20,9 +20,8 @@ struct StateIdsResponse {
 	pdu_ids: Vec<OwnedEventId>,
 }
 
-/// Call /state_ids to find out what the state at this pdu is. We trust the
-/// server's response to some extend (sic), but we still do a lot of checks
-/// on the events
+/// Fetch state before this PDU. A peer can omit IDs, but every state event
+/// it does name must be available and checked before we use the snapshot.
 #[implement(super::Service)]
 #[tracing::instrument(
 	level = "debug",
@@ -77,6 +76,21 @@ async fn assemble_state(
 		.fetch_auth(eval, state_ids)
 		.boxed() // cold arm: federation fallback
 		.await;
+
+	// fetch_auth is best-effort and unordered. Compare only borrowed IDs
+	// against the sorted request before interning any state keys.
+	if state_vec.len() != pdu_ids.len() {
+		return Err!(Request(NotFound("Could not obtain every event named in state_ids.")));
+	}
+
+	let mut fetched: Vec<_> = state_vec
+		.iter()
+		.map(|(pdu, _)| pdu.event_id())
+		.collect();
+	fetched.sort_unstable();
+	if !fetched.into_iter().eq(pdu_ids) {
+		return Err!(BadServerResponse("Fetched events do not match the requested state IDs."));
+	}
 
 	let mut state: HashMap<ShortStateKey, OwnedEventId> = HashMap::with_capacity(state_vec.len());
 	for (pdu, _) in state_vec {
