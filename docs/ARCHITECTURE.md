@@ -21,6 +21,10 @@ Classic sync builds joined, invited and left room responses relative to a positi
 
 ### Filtered archived timelines
 
+In [classic sync](../src/api/client/sync/v3/left.rs), an incremental token selects departures by position. Initial sync with `include_leave` requests all retained departures. Without that option a real ban or a leave sent by someone other than the requester still qualifies, following [Synapse's notification behavior](TESTING.md#initial-sync-after-removal). An absent event or a synthetic leave cannot establish a forced removal. Room filters, the token boundary and the forgotten marker take precedence.
+
+A direct timeline read at the recorded departure count can rule out a self-authored leave without loading a room snapshot. A count from another implementation may point beyond the departure. Any other result goes through the normal membership lookup, which also supplies the event for users who never joined. The code preserves the existing storage format and incremental path.
+
 The [classic sync archive](../src/api/client/sync/v3/left.rs) bounds the room scan at the user's departure. For a positive limit the room filter and ignored-sender rules run on that bounded window before selecting the first event. Legacy `state` uses that event's preceding snapshot. The previous behavior could choose a hidden creation event, find no preceding state and substitute the later departure snapshot. `state_after` continues to use the end of the user's membership.
 
 An empty filtered page retains the scan's resume position or its oldest examined event. With a zero limit the server still reads one event so the caller can receive their own departure in state. These choices preserve the scan budget and the existing handling of imported departure positions. See [the HTTP fixture](TESTING.md#state-at-the-start-of-an-archived-timeline).

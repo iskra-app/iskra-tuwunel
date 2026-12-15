@@ -520,3 +520,45 @@ In the second full run only the missing-history result changed from `97f9b9734`.
 The native [missing-frontier case](../src/main/tests/state_local_build/missing_rows.rs) caught a regression after those two full runs. It removes the event body while preserving the timeline position and state. The first implementation treated this as missing history and stopped before the state walk. The revised walk checks the placement index separately. A damaged mapping fails the lookup, a missing body at a recorded position reaches the original state recovery path, and a truly absent ancestor can still trigger the retry. The existing test then passed all twenty cases on its own. The three HTTP targets for room binding, previous events and rejected predecessors also passed. Nightly `cargo fmt --all -- --check` and gofmt were clean.
 
 After that correction the ARM64 nightly all-features testee `sha256:c5e4ae1d898277b1b668228c2152ccdee7ea5f535651319a58c0ea97b2c6b018` passed all six standalone peer cases on Linux. The native run of all 117 selected service tests and stable Clippy passed on macOS. The same filter in `retry-final-focused` again reported 50 passes and one failure. The third complete run, `retry-final-full`, reproduced `retry-clean` byte for byte (757 / 108 / 8). Its report is the checked-in expectation. The deep-chain guard passed in both final runs. Across 281 processes median and p95 peak RSS reached 143968 and 160656 KiB, with median CPU time 209092 µs.
+
+### Initial sync after removal
+
+Matrix defines [`rooms.leave`](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv3sync) for departed and banned users. The [filter](https://spec.matrix.org/v1.19/client-server-api/#filtering) defaults `include_leave` to false. The [leaving rules](https://spec.matrix.org/v1.19/client-server-api/#leaving-rooms) give a kick the same effect as a voluntary leave. For initial notification of a kick the fork follows [Synapse's handling of removals](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/handlers/sync.py#L3738-L3753) as a compatibility exception. The [Rust SDK](https://github.com/matrix-org/matrix-rust-sdk/blob/6345082309c7a2aba176c7d1c04e8a95a1ec6748/crates/matrix-sdk-base/src/client.rs#L780-L795) processes these [membership updates](https://github.com/matrix-org/matrix-rust-sdk/blob/6345082309c7a2aba176c7d1c04e8a95a1ec6748/crates/matrix-sdk-base/src/response_processors/room/sync_v2.rs#L144-L173) through the leave map. Without the entry a client starting after delivery would never see the removal or its sender at the next token. Eligibility to rejoin and visibility of history do not change.
+
+The [stock unban test](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/federation_room_ban_test.go#L23-L50) can start syncing before or after the ban arrives. The [two-server test](../tests/complement/initial_departures_test.go) waits for incremental delivery of three departures, then asks for a fresh sync. On `97f9b9734` and the first [history retry build](#retrying-history-after-a-non-canonical-reply), the default and explicit false filters omitted both removals. The inclusive filter returned all three. The native [HTTP regression](../src/main/tests/sync_left_foreign_count.rs) likewise failed with a missing ban before the change.
+
+Use the [standalone command](#state-across-a-history-gap) with `-run="^TestIskra(InitialDepartures|RetainedLeaves)$"` and input `tests/complement/initial_departures_test.go`. The cost check creates 64 public rooms, keeps one owner joined in each and has the other user leave. It measures the first request after a server restart and 21 more initial syncs without a filter. All 64 rooms must remain retrievable with `include_leave=true`. These local times include the HTTP client. A restart may keep the filesystem cache warm.
+
+```sh
+git log -1 -S 'fn initial_sync_distinguishes_forced_and_voluntary_departures' --format=%H -- src/main/tests/sync_left_foreign_count.rs
+RUST_TEST_THREADS=1 TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 cargo +stable test --locked --no-default-features -p tuwunel \
+  --config 'profile.test.package.tuwunel_service.debug=0' --config 'profile.test.package.tuwunel_api_client.debug=0' --jobs 1 \
+  --test sync_left_foreign_count --test sync_left_foreign_state --test sync_history_visibility \
+  --test forgotten_leave --test sync_full_state --test sync_state_after_corruption \
+  --test state_departed_member --test sync_join_detection --test sync_v5_rescinded_invite
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 cargo +stable test --locked --no-default-features -p tuwunel_api_client \
+  --config 'profile.test.package.tuwunel_service.debug=0' --config 'profile.test.package.tuwunel_api_client.debug=0' \
+  --lib --jobs 1 -- sync:: --test-threads=2
+nice -n 12 cargo +stable clippy --locked --no-default-features --no-deps --jobs 1 --profile test \
+  --config 'profile.test.package.tuwunel_service.debug=0' --config 'profile.test.package.tuwunel_api_client.debug=0' -p tuwunel_api_client --tests
+nice -n 12 cargo +stable clippy --locked --no-default-features --no-deps --jobs 1 --profile test \
+  --config 'profile.test.package.tuwunel_service.debug=0' --config 'profile.test.package.tuwunel_api_client.debug=0' -p tuwunel --test sync_left_foreign_count
+CI=true docker/bake.sh complement-testee
+complement_baseline_gate=0 complement_results_dir=target/complement-ban-focused \
+  bash docker/complement.sh '^Test(ArchivedRoomsHistory|BannedUserCannotSendJoin|CannotKick.*|CannotSendNonLeaveViaSendLeaveV2|CumulativeJoinLeaveJoinSync|FederationRejectInvite|FederationRoomsInvite|FederationSlidingSyncReInviteAfterLeave|GappedSyncLeaveSection|InviteFiltering|InviteFromIgnoredUsersDoesNotAppearInSync|LeaveEvent.*|LeftRoomFixture|NotPresentUserCannotBanOthers|OlderLeftRoomsNotInLeaveSection|RoomForget|RoomsInvite|SyncFilter|SyncLeaveSection|SyncOmitsStateChangeOnFilteredEvents|SyncTimelineGap|UnbanViaInvite|DeviceListUpdates|MessagesOverFederation)$'
+```
+
+On macOS all twelve HTTP tests in the nine targets above and 99 client sync library tests passed. The native regression covers a migrated count just beyond the kick, a default response, timeline limits 0, 1 and 10, an incremental sync, forgetting, and messages sent after departure. The private-room case returned exactly one event to a user banned before joining. It contained their own ban. To run the HTTP fixture in this revision, pass the target name through Cargo's `--test` and set `RUST_TEST_THREADS` in the environment. The server's test argument parser also consumes test-name filters passed after `--` and rejects them before boot.
+
+The first Clippy run including dependencies was interrupted during high host load. Both package checks above passed in the reduced-debug profile with dependency linting excluded. Nightly workspace formatting and gofmt passed. The two-server case also reproduced the original missing ban and kick on the final `774e21f04` history build.
+
+The ARM64 nightly all-features testee `sha256:79af53ec52b1c0c2383b5a9e99da700d98d08e08b4f98b1e88d013c4ba00448c` passed both standalone tests. The stock `TestUnbanViaInvite` passed ten consecutive runs. The focused run returned 104 passes, no failures and one existing skip for the empty incremental archive timeline. `ban-full` reproduced the [previous full report](#retrying-history-after-a-non-canonical-reply) byte for byte (757 / 108 / 8). The additional deep-chain check passed. Across 281 testee processes median and p95 peak RSS reached 144296 and 156008 KiB, with median CPU time 201032 µs.
+
+For the cost check add `-count=3` and select only `^TestIskraRetainedLeaves$` on each build. Both builds passed all three trials. Each column gives the median of the three per-trial values in milliseconds.
+
+| ARM64 build | First after restart | Warm median | Warm p95 |
+| --- | ---: | ---: | ---: |
+| `774e21f04` | 6.140 | 3.528 | 3.893 |
+| Initial removals | 10.213 | 6.548 | 7.121 |
+
+Distinguishing removals added 3.02 ms to the warm median for 64 retained voluntary leaves with no joined rooms. This affects initial sync without inclusive history. The membership check uses the existing departure and timeline records. Measure a larger mixed workload before choosing how to batch these reads.

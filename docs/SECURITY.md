@@ -40,6 +40,8 @@ Review the cost of first contact for users who share many rooms and the ordering
 
 ### Reading an archived room
 
+Initial notification of a removal requires the requester's own departure in room state. A timeline lookup at the recorded count can suppress a voluntary leave. It cannot grant access. [Check both local and remote removals](TESTING.md#initial-sync-after-removal), including a banned user who never joined a private room. Only that user's membership may appear there. Repeat with a zero timeline, a shifted count and a forgotten room. Review the cost of accounts with many retained departures and many forced removals before rollout.
+
 For [filtered timelines](ARCHITECTURE.md#filtered-archived-timelines), select the start of legacy state within the authorized window. The departure still bounds the timeline, its pagination cursor and the end-state lookup. The archive retains its special checks for forgotten rooms and users who never joined. A filtered page can be empty, so test its cursor against later messages as well as checking both forms of state. Review these visibility boundaries before deployment.
 
 ### History at a remote rejoin

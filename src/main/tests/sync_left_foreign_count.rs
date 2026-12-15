@@ -1,7 +1,10 @@
 #![cfg(test)]
 
 use serde_json::{Value, json};
-use tuwunel_core::{Err, Result, err, ruma::RoomId};
+use tuwunel_core::{
+	Err, Result, err,
+	ruma::{RoomId, UserId},
+};
 use tuwunel_service::Services;
 
 use self::{
@@ -254,6 +257,144 @@ async fn filtered_history(services: &Services, base: &str) -> Result {
 			);
 		}
 	}
+
+	Ok(())
+}
+
+/// An initial sync must tell a client about a removal even when the
+/// membership event reached this server before the first sync request.
+#[test]
+fn initial_sync_distinguishes_forced_and_voluntary_departures() -> Result {
+	boot(
+		"sync-initial-departures",
+		["database.pool.max_workers=32", "logging.enable=false"],
+		initial_departures,
+	)
+}
+
+async fn initial_departures(services: &Services, base: &str) -> Result {
+	let owner_id = register(services, "removalowner", OWNER_TOKEN).await?;
+	let user_id = register(services, "removedmember", LEAVER_TOKEN).await?;
+	let owner = Client { services, base, token: OWNER_TOKEN };
+	let user = Client { services, base, token: LEAVER_TOKEN };
+
+	let room = json!({"preset": "public_chat"});
+	let banned = owner.create_room(&room).await?;
+	let kicked = owner.create_room(&room).await?;
+	let left = owner.create_room(&room).await?;
+	for id in [&banned, &kicked, &left] {
+		user.act(id, "join").await?;
+	}
+	let before = user.get("sync?timeout=0").await?;
+	let since = field(&before, "next_batch")?;
+	owner.act_on(&banned, "ban", &user_id).await?;
+	owner.act_on(&kicked, "kick", &user_id).await?;
+	// A migrated departure count can point just beyond the actual kick.
+	let imported = *services.globals.next_count();
+	services.db["roomuserid_leftcount"].put_raw((&kicked, &user_id), imported.to_be_bytes());
+	user.act(&left, "leave").await?;
+	for (id, txn) in [(&banned, "ban"), (&kicked, "kick"), (&left, "leave")] {
+		owner
+			.send_text(id, txn, "after departure")
+			.await?;
+	}
+	services.clear_cache().await;
+
+	let check = |sync: &Value, voluntary: bool, zero: bool| {
+		for (id, membership, sender) in [
+			(&banned, "ban", &owner_id),
+			(&kicked, "leave", &owner_id),
+			(&left, "leave", &user_id),
+		] {
+			let archive = &sync["rooms"]["leave"][id.as_str()];
+			assert!(sync["rooms"]["join"][id.as_str()].is_null());
+			if id == &left && !voluntary {
+				assert!(archive.is_null());
+				continue;
+			}
+			assert!(archive.is_object(), "missing {membership} from {sender}");
+			let timeline = &archive["timeline"]["events"];
+			if zero {
+				assert_eq!(timeline, &json!([]));
+			}
+			let events = if zero { &archive["state"]["events"] } else { timeline };
+			let events = events.as_array().expect("membership events");
+			assert!(
+				events
+					.iter()
+					.all(|e| e["content"]["body"] != "after departure")
+			);
+			assert_eq!(
+				events
+					.iter()
+					.filter(|e| {
+						e["type"] == "m.room.member"
+							&& e["state_key"] == user_id.as_str()
+							&& e["sender"] == sender.as_str()
+							&& e["content"]["membership"] == membership
+					})
+					.count(),
+				1
+			);
+		}
+	};
+
+	check(&user.get("sync?timeout=0").await?, false, false);
+	check(
+		&user
+			.get(&format!("sync?timeout=0&since={since}"))
+			.await?,
+		true,
+		false,
+	);
+	for (voluntary, limit) in [(false, 0), (false, 1), (true, 0), (true, 10)] {
+		let filter = json!({"room":{"include_leave":voluntary,"timeline":{"limit":limit}}});
+		let created = user
+			.post(&format!("user/{user_id}/filter"), &filter)
+			.await?;
+		let response = user
+			.get(&format!("sync?timeout=0&filter={}", field(&created, "filter_id")?))
+			.await?;
+		check(&response, voluntary, limit == 0);
+	}
+
+	user.act(&kicked, "forget").await?;
+	let fresh = user.get("sync?timeout=0").await?;
+	assert!(fresh["rooms"]["leave"][kicked.as_str()].is_null());
+	assert!(fresh["rooms"]["leave"][banned.as_str()].is_object());
+
+	check_ban_before_join(&owner, &user, &user_id).await
+}
+
+/// Learning about a ban cannot grant the banned user access to a private
+/// room they never joined. Only their own departure belongs in the response.
+async fn check_ban_before_join(owner: &Client<'_>, user: &Client<'_>, id: &UserId) -> Result {
+	let room = owner
+		.create_room(&json!({"preset": "private_chat", "topic": "private"}))
+		.await?;
+	owner
+		.send_text(&room, "private", "before ban")
+		.await?;
+	owner.act_on(&room, "ban", id).await?;
+	owner
+		.send_text(&room, "later", "after ban")
+		.await?;
+
+	let sync = user.get("sync?timeout=0").await?;
+	let archive = &sync["rooms"]["leave"][room.as_str()];
+	let events: Vec<_> = ["state", "timeline"]
+		.into_iter()
+		.flat_map(|section| {
+			archive[section]["events"]
+				.as_array()
+				.into_iter()
+				.flatten()
+		})
+		.collect();
+	assert_eq!(events.len(), 1);
+	assert_eq!(events[0]["type"], "m.room.member");
+	assert_eq!(events[0]["state_key"], id.as_str());
+	assert_eq!(events[0]["content"]["membership"], "ban");
 
 	Ok(())
 }

@@ -157,11 +157,6 @@ async fn handle_left_room(
 		return Ok(None);
 	}
 
-	let include_leave = filter.room.include_leave;
-	if since == 0 && !include_leave {
-		return Ok(None);
-	}
-
 	// Cannot sync unless the event falls within the snapshot. The room is only
 	// sync'ed once to the client, after that it's too late.
 	if since != 0 && left_count <= since {
@@ -174,6 +169,20 @@ async fn handle_left_room(
 		.await?;
 
 	if forgotten && since == 0 {
+		return Ok(None);
+	}
+
+	// Most retained departures are voluntary. A direct hit on the user's
+	// own leave avoids loading a state snapshot for every archived room.
+	// Imported counts may name no event, or an unrelated one.
+	let removals_only = since == 0 && !filter.room.include_leave;
+	if removals_only
+		&& services
+			.timeline
+			.get_pdu_at(room_id, PduCount::Normal(left_count))
+			.await
+			.is_ok_and(|event| voluntary_leave(&event, sender_user))
+	{
 		return Ok(None);
 	}
 
@@ -191,6 +200,16 @@ async fn handle_left_room(
 		.then_async(|| own_departure(services, room_id, sender_user))
 		.map(Option::flatten)
 		.await;
+
+	// An initial sync that races with a kick or ban must still deliver
+	// the removal. Only a real departure in room state can establish it.
+	if removals_only
+		&& departure
+			.as_ref()
+			.is_none_or(|event| voluntary_leave(event, sender_user))
+	{
+		return Ok(None);
+	}
 
 	if refused || {
 		let membership = departure
@@ -242,6 +261,10 @@ async fn handle_left_room(
 		departure,
 	})
 	.await
+}
+
+fn voluntary_leave(event: &PduEvent, user_id: &UserId) -> bool {
+	event.sender() == user_id && event.membership_for(user_id) == Some(MembershipState::Leave)
 }
 
 /// Whether the room holds no departure event this sync can send.
