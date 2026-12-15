@@ -109,7 +109,7 @@ The corrected local run reproduced all 30 failed top-level records and their nes
 | Failed top-level names (omit the `Test` prefix) | Initial assessment and next evidence |
 | --- | --- |
 | ClientSpacesSummary | Non-space child links, suggested-only child state and page contents diverge. See the four focused results below. |
-| PartialStateJoin | Upstream fetches full state during join. Many partial-state fixtures fail during setup at the same join helper. Assess their downstream expectations once the partial-state precondition is met. [MSC inventory](development/compliance/msc.md) |
+| PartialStateJoin | Upstream fetches full state during join. [55 leaf cases](#reduced-join-responses-and-background-state-recovery) fail at the same join helper in the later fork run. Assess their downstream expectations once the partial-state precondition is met. [MSC inventory](development/compliance/msc.md) |
 | MSC4242JoinLeaveRejoinPublicRoom, MSC4242JoinPublicRoomWithRejectedStateDAGEvents, MSC4242RejectionCascadesOnRejoin, MSC4242RejoinMergesOldAndNewStateDAGBranches | Join rejects the experimental state-DAG room version. |
 | MSC3389RedactionPreservesPlainRelation, MSC3389RedactionPreservesRelation, MSC3757OwnedState | Room creation rejects the proposal-specific versions. The inventory identifies MSC4354 as the successor to MSC3757. |
 | ThreadSubscriptions, MSC4308ThreadSubscriptionsSlidingSync | The unstable subscription request returns HTTP 404. Creating a subscription is also a prerequisite for the Sliding Sync cases. |
@@ -656,4 +656,29 @@ TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 nice -n 10 cargo +stable t
   --config 'profile.test.package.tuwunel_service.debug=0' --lib --jobs 1 -- --test-threads=2
 ```
 
-On macOS all 49 focused service tests and all 1,275 service tests with `email` passed. This includes the five push fixtures that require SMTP configuration. The three HTTP thread targets passed. The bench compilation check, nightly workspace formatting and stable Clippy on the five packages and 21 integration targets passed after rescheduling the checks around another build. Cargo still reports its manifest warnings about nightly lint configuration.
+On macOS at `c0ed14614` all 49 focused service tests and all 1,275 service tests with `email` passed. This includes the five push fixtures that require SMTP configuration. All 26 tests in the 21 HTTP targets passed in eight groups. These include the [15 earlier targets](#combined-storage-and-membership-checks) and the six listed above. The bench compilation check, nightly workspace formatting and stable Clippy on the five packages and 21 integration targets passed after rescheduling the checks around another build. Cargo still reports its manifest warnings about nightly lint configuration.
+
+### Reduced join responses and background state recovery
+
+[MSC3706](https://github.com/matrix-org/matrix-spec-proposals/pull/3706) was merged. The [v2 send_join response](https://spec.matrix.org/v1.19/server-server-api/#put_matrixfederationv2send_joinroomideventid) can omit membership events. The [MSC3902 overview](https://github.com/matrix-org/matrix-spec-proposals/pull/3902) was closed without merging. Responding to a reduced join and making a new room usable before state is complete are separate capabilities.
+
+On the `af38b939b` run, `TestPartialStateJoin` accounted for 60 failing rows, including four group rows. Of 56 failing leaf tests, 55 reported HTTP 502 at the [shared join helper](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/msc3902/federation_room_join_partial_state_test.go#L4351-L4372). The [remaining case](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/msc3902/federation_room_join_partial_state_test.go#L1256-L1311) used a second homeserver. Six more tests in this group were skipped. Do not infer the results of the post-join checks from setup failures.
+
+The peer registers [state_ids](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/msc3902/federation_room_join_partial_state_test.go#L4415-L4433) and [state](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/msc3902/federation_room_join_partial_state_test.go#L4472-L4482) handlers for the last event **before** the join. [Tuwunel](../src/service/membership/join.rs) waits for `/state` at the join event itself. The [state response](https://spec.matrix.org/v1.19/server-server-api/#get_matrixfederationv1state_idsroomid) describes state before applying the named event. Merely changing the requested ID to the predecessor can lose the predecessor's own membership update. A server starting from an earlier snapshot must apply the missing events and resolve forks.
+
+```sh
+complement_results_dir=target/complement-partial complement_baseline_gate=0 \
+  bash docker/complement.sh '^TestPartialStateJoin$'
+jq -r 'select((.Output // "") | contains("federation_room_join_partial_state_test.go:4369:") and contains("502 Bad Gateway")) | .Test' \
+  target/complement-partial/logs.jsonl | sort -u | wc -l
+```
+
+The [independent peer](../tests/complement/omitted_members_test.go) removes member events from `send_join`, then offers the full snapshot at the new join ID. The last event before the join adds a second remote member with a room-specific name. Check all three members through `joined_members` and exactly one copy of the omitted membership across the two sections of initial sync. Use the same [standalone tester](#state-across-a-history-gap) with `omitted_members_test.go` and `^TestIskraOmittedMembersAtJoin$`. This exercises the synchronous path in room versions 10 and 12.
+
+On the ARM64 nightly all-features testee the omitted-member case passed on both versions at `af38b939b` and again at `c0ed14614`. This verifies the completed roster and initial sync. It gives no evidence that a room can be used during recovery.
+
+### Combined federation and storage run
+
+The ARM64 testee built from `c0ed14614` (nightly test profile, all features, manifest `sha256:147b0af1cca6405a84ab78772f9178b2565540d9f70d6dd501ce262dd4e6848f`) passed the standalone peers for [rejoined history](#shared-history-on-a-remote-rejoin), [pending visibility](#pending-message-visibility), [missing history retries](#retrying-history-after-a-non-canonical-reply), [initial removals](#initial-sync-after-removal) and [state recovery](#state-across-a-history-gap). The full [Complement command](#complement) with `complement_results_dir=target/complement-db-full` returned 757 pass, 108 fail and 8 skip including group rows, identical to the [earlier run](#initial-sync-after-removal) and the [checked-in results](../tests/complement/results.jsonl). The separate [visibility check](#rejected-events-in-the-deep-chain-test) passed.
+
+Across the 281 process samples in each runtime archive, median peak RSS was 142,880 KiB (previously 144,296) and p95 was 155,732 KiB (156,008). Maximum RSS rose from 174,140 to 208,888 KiB in different cases. The new high came from `TestPartialStateJoin/PartialStateJoinSyncsUsingOtherHomeservers`. Total recorded CPU time rose from 120.93 to 135.00 seconds, including 30.55 versus 24.41 seconds on the MSC4297 conflicted subgraph. These are single full test runs on a shared machine. Use repeated matched workloads before attributing a cost to the storage change.
