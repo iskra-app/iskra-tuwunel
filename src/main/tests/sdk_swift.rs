@@ -52,17 +52,27 @@ async fn exercise(services: &Services, base: &str) -> Result {
 			.await?;
 	}
 
-	let stores = temp_dir().join(format!("tuwunel-sdk-{}", random_string(24)));
-	DirBuilder::new().mode(0o700).create(&stores)?;
+	let root = temp_dir().join(format!("tuwunel-sdk-{}", random_string(24)));
+	DirBuilder::new().mode(0o700).create(&root)?;
 	let result = async {
+		let stores = root.join("original");
+		DirBuilder::new().mode(0o700).create(&stores)?;
 		let checkpoint = phase(&driver, &stores, port, "start", password.as_bytes()).await?;
 		assert!(!checkpoint.is_empty(), "first process returned no state");
-		let reply = phase(&driver, &stores, port, "resume", &checkpoint).await?;
-		assert!(reply.is_empty(), "unexpected second process output");
+		let recovery = phase(&driver, &stores, port, "resume", &checkpoint).await?;
+		assert!(!recovery.is_empty(), "second process returned no recovery data");
+
+		// Neither the original SQLite stores nor the old processes can supply
+		// the Megolm session used by the new device.
+		remove_dir_all(&stores)?;
+		let fresh = root.join("replacement");
+		DirBuilder::new().mode(0o700).create(&fresh)?;
+		let reply = phase(&driver, &fresh, port, "recover", &recovery).await?;
+		assert!(reply.is_empty(), "unexpected recovery process output");
 		Ok(())
 	}
 	.await;
-	remove_dir_all(&stores)?;
+	remove_dir_all(&root)?;
 	result
 }
 

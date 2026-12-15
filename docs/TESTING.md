@@ -817,7 +817,7 @@ The [Rust fixture](../src/main/tests/sdk_swift.rs) provisions two users on a new
 
 A fresh process opens the same encrypted stores with separate cache paths, restores both device IDs, and requires the missed message in the recipient's room preview before requesting history by ID. It decrypts the original message and sends an encrypted reply in the other direction. Both clients log out. The fixture caps each process at 120 seconds. Failures report the phase and the numeric exit code from `Check`. Running the full test binary without `--ignored` skips this optional check.
 
-On macOS with the `f16d2c9c8` test server, the script passed in 3.99 s of test time. The server used the native test profile without default features and the SDK used SwiftPM debug. Five additional runs of the same two binaries with `TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1` passed with fresh accounts and stores in 2.48, 2.48, 2.04, 2.51 and 2.47 s. These durations include boot and shutdown. The same driver also passed when linked directly with the SDK objects from the local Iskra build. This covers two SDK clients on one Mac. It does not exercise iOS provisioning, notification delivery, or recovery on a device with no previous store.
+On macOS with the `f16d2c9c8` test server, the script passed in 3.99 s of test time. The server used the native test profile without default features and the SDK used SwiftPM debug. Five additional runs of the same two binaries with `TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1` passed with fresh accounts and stores in 2.48, 2.48, 2.04, 2.51 and 2.47 s. These durations include boot and shutdown. The same driver also passed when linked directly with the SDK objects from the local Iskra build. This covers two SDK clients on one Mac. The original run did not exercise iOS provisioning, notification delivery or recovery on a device with no previous store. The [expanded check](#restoring-history-on-an-empty-device) covers the last case.
 
 ### Encrypted Olm delivery across federation
 
@@ -862,3 +862,21 @@ The comparison includes the [upstream single scan](UPSTREAM.md#one-time-key-orde
 The [full ARM64 run](#complement) with `complement_results_dir=target/complement-otk-full` on the same `36a93a993` testee returned 757 pass, 108 fail and 8 skip including parents. The [result file](../tests/complement/results.jsonl) is byte-identical to [the control](#combined-federation-and-storage-run), SHA-256 `cfa990c1bf6ed63e57d074195e64b3dfe983b2b3492c6818e49c5e6b064a3719`. The [deep chain visibility guard](#rejected-events-in-the-deep-chain-test) passed. The standalone tests above and the Swift test are outside these counts. No local rerun of the separate Complement crypto suite is implied.
 
 Across the 281 process samples on each side, median peak RSS was 143,560 KiB against 142,880 for the control. P95 was 157,884 against 155,732 KiB. Maximum RSS was 196,832 KiB in `TestACLsForEDUs` against 208,888 in a different case. Total recorded CPU time was 127.14 against 135.00 seconds. The different peak cases and single samples make the paired upload measurements more useful for assessing this particular workload.
+
+### Restoring history on an empty device
+
+The [same driver](#matrix-rust-sdk-cold-start) now adds a third process. After the encrypted reply the recipient enables recovery, waits for a stable upload, and checks the [current version](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv3room_keysversion) and encrypted room sessions through the raw API. The algorithm must be `m.megolm_backup.v1.curve25519-aes-sha2`, the count must be positive, and each returned session must have nonempty ciphertext, ephemeral key and MAC.
+
+Both original clients log out and exit. The Rust fixture removes the original client directory before starting a new process in a different empty directory. The replacement logs in with a new store passphrase. It must see the same user and backup version, a different device ID, and the original event still encrypted. Only after SDK recovery and device verification can the client pass the test by decrypting the exact original event and comparing the sender and random text.
+
+This is a Matrix device change in the real SDK on one Mac. Two physical devices and the app's Keychain remain outside this fixture.
+
+On macOS with the `f3d430749` server and the same SDK pin, `TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1 tests/sdk-swift/run.sh` passed in 4.40 s of test time. Ten additional invocations of the two test binaries on fresh databases passed in 2.48 to 3.14 s (median 2.78 s). The accompanying server tests cover replacement by a newer version and refusal of stale writes to a session, room or whole backup. Each stale write must return HTTP 403 with `M_WRONG_ROOM_KEYS_VERSION` and the current version. This is separate from changing a recovery code.
+
+```sh
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1 nice -n 10 cargo +stable test --locked \
+  --no-default-features -p tuwunel --config 'profile.test.package.tuwunel_service.debug=0' \
+  --config 'profile.test.package.tuwunel_api_client.debug=0' --jobs 1 --test backup_put_race --test backup_delete
+```
+
+Both HTTP targets passed. The same Cargo options with `clippy --profile test` in place of `test` and `--test sdk_swift` added passed, as did nightly formatting and ShellCheck on the script.

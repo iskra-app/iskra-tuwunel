@@ -9,6 +9,7 @@ import os
 private enum Check: Int32, Error {
     case setup = 10, discovery, login, roomCreation, invite, join, subscription
     case members, encryption, send, wire, decryption, restoration, identity, catchup
+    case enable, backup, metadata, sessions, previous, before, recover, verified
 }
 
 // The multi-process SDK requires a session delegate. Never address a real
@@ -50,6 +51,21 @@ private struct Checkpoint: Codable {
     let text: String
     let offline: String
     let passphrase: String
+    let password: String
+}
+
+// No access token, signing material or old store passphrase crosses into
+// the third process. Both previous devices have signed out by then.
+private struct Recovery: Codable {
+    let password: String
+    let recoveryKey: String
+    let version: String
+    let user: String
+    let oldDevice: String
+    let sender: String
+    let room: String
+    let event: String
+    let text: String
 }
 
 private struct Device {
@@ -207,7 +223,7 @@ private func start(_ password: String, base: String) async throws -> Checkpoint 
     _ = try await send(offline, from: alice, room: owner, base: base, excluding: event)
     await alice.sync.stop()
     return try Checkpoint(alice: SavedDevice(alice.client), bob: SavedDevice(bob.client),
-        room: id, event: event, text: text, offline: offline, passphrase: storeKey)
+        room: id, event: event, text: text, offline: offline, passphrase: storeKey, password: password)
 }
 
 // Require the SDK's own sync projection to pick up a message sent while
@@ -225,7 +241,44 @@ private func catchUp(_ state: Checkpoint, in room: Room) async throws {
     throw Check.catchup
 }
 
-private func resume(_ state: Checkpoint, base: String) async throws {
+private final class RecoveryProgress: EnableRecoveryProgressListener {
+    func onUpdate(status: EnableRecoveryProgress) {}
+}
+
+private func backupVersion(_ device: Device, room: String, base: String) async throws -> String {
+    let http = URLSession(configuration: .ephemeral)
+    defer { http.invalidateAndCancel() }
+    let session = try device.client.session()
+    func get(_ path: String) async throws -> [String: Any] {
+        guard let url = URL(string: "\(base)/_matrix/client/v3/room_keys/\(path)")
+        else { throw Check.backup }
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.setValue("Bearer " + session.accessToken, forHTTPHeaderField: "Authorization")
+        let (data, response) = try await http.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let value = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { throw Check.backup }
+        return value
+    }
+    let metadata = try await get("version")
+    guard metadata["algorithm"] as? String == "m.megolm_backup.v1.curve25519-aes-sha2",
+          let count = metadata["count"] as? Int, count > 0,
+          let etag = metadata["etag"] as? String, !etag.isEmpty,
+          let version = metadata["version"] as? String, !version.isEmpty,
+          let escaped = room.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+          let encoded = version.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+    else { throw Check.metadata }
+    let result = try await get("keys/\(escaped)?version=\(encoded)")
+    guard let sessions = result["sessions"] as? [String: [String: Any]], !sessions.isEmpty,
+          sessions.values.allSatisfy({ entry in
+              guard let data = entry["session_data"] as? [String: String] else { return false }
+              return ["ciphertext", "ephemeral", "mac"].allSatisfy { data[$0]?.isEmpty == false }
+          })
+    else { throw Check.sessions }
+    return version
+}
+
+private func resume(_ state: Checkpoint, base: String) async throws -> Recovery {
     let alice = try await Device.connect("alice", to: base, passphrase: state.passphrase, saved: state.alice)
     let bob = try await Device.connect("bob", to: base, passphrase: state.passphrase, saved: state.bob)
     let owner = try await alice.ready(state.room)
@@ -235,10 +288,48 @@ private func resume(_ state: Checkpoint, base: String) async throws {
     let text = UUID().uuidString
     let event = try await send(text, from: bob, room: peer, base: base)
     try await read(event, in: owner, sender: state.bob.user, expected: text)
+    let crypto = bob.client.encryption()
+    let recovery: String
+    do {
+        recovery = try await crypto.enableRecovery(waitForBackupsToUpload: true,
+            passphrase: nil, progressListener: RecoveryProgress())
+        try await crypto.waitForBackupUploadSteadyState(progressListener: nil)
+    } catch { throw Check.enable }
+    guard !recovery.isEmpty, crypto.recoveryState() == .enabled, crypto.backupState() == .enabled
+    else { throw Check.enable }
+    let version = try await backupVersion(bob, room: state.room, base: base)
     await bob.sync.stop()
     await alice.sync.stop()
     try await bob.client.logout()
     try await alice.client.logout()
+    return Recovery(password: state.password, recoveryKey: recovery, version: version,
+        user: state.bob.user, oldDevice: state.bob.device, sender: state.alice.user,
+        room: state.room, event: state.event, text: state.text)
+}
+
+private func recover(_ state: Recovery, base: String) async throws {
+    let replacement = try await Device.connect("bob", to: base, passphrase: UUID().uuidString,
+        password: state.password)
+    let room = try await replacement.ready(state.room)
+    let crypto = replacement.client.encryption()
+    guard try replacement.client.userId() == state.user,
+          try replacement.client.deviceId() != state.oldDevice
+    else { throw Check.identity }
+    guard try await crypto.backupExistsOnServer(), crypto.recoveryState() != .enabled,
+          try await backupVersion(replacement, room: state.room, base: base) == state.version
+    else { throw Check.previous }
+    let before = try await room.loadOrFetchEvent(eventId: state.event)
+    guard case .messageLike(.roomEncrypted) = try before.content() else { throw Check.before }
+    do { try await crypto.recover(recoveryKey: state.recoveryKey) }
+    catch { throw Check.recover }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+    while crypto.recoveryState() != .enabled || crypto.verificationState() != .verified {
+        guard ContinuousClock.now < deadline else { throw Check.verified }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    try await read(state.event, in: room, sender: state.sender, expected: state.text)
+    await replacement.sync.stop()
+    try await replacement.client.logout()
 }
 
 @main
@@ -260,7 +351,10 @@ private enum SDKTest {
                 let state = try await start(password, base: base)
                 FileHandle.standardOutput.write(try JSONEncoder().encode(state))
             case "resume":
-                try await resume(JSONDecoder().decode(Checkpoint.self, from: input), base: base)
+                let state = try await resume(JSONDecoder().decode(Checkpoint.self, from: input), base: base)
+                FileHandle.standardOutput.write(try JSONEncoder().encode(state))
+            case "recover":
+                try await recover(JSONDecoder().decode(Recovery.self, from: input), base: base)
             default:
                 throw Check.setup
             }
