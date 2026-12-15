@@ -37,7 +37,7 @@ pub struct Service {
 
 impl crate::Service for Service {
 	fn build(args: &crate::Args<'_>) -> Result<Arc<Self>> {
-		let db = Data::new(args);
+		let db = Data::new(args)?;
 
 		let server_user =
 			server_user(&args.server.config.admin.server_user_localpart, &args.server.name)?;

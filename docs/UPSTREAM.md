@@ -57,3 +57,7 @@ The first four upstream commits after the fork point address one data integrity 
 The integration keeps the original commits in the history. The [space endpoint](../src/api/client/space.rs) needs both depth-first child selection and fallible creation of the continuation's short room IDs. [Shared history](../src/service/rooms/timeline/rejoin.rs) must propagate a failed event lookup before staging recovered messages. The [regression](../src/main/tests/short_mapping_retention.rs) exercises the three mappings together. The original fork point remains the reference for historical test results.
 
 The fork's [rejection handler](../src/service/rooms/event_handler/rejected_prev.rs) also checks for errors while applying an accepted predecessor to its snapshot. The [visibility fixture](../src/service/rooms/state_accessor/user_can/tests.rs) now requires an allocated room ID. With the four commits integrated the common ancestor with the audited `a5cef0cbd` is `14499a865`, leaving 149 upstream commits outside this range. See the [local checks](TESTING.md#persistent-identifiers).
+
+### Counter startup errors
+
+The fork propagates a [database initialization error](../src/service/globals/data.rs) through the existing service builder. At [the integrated revision](https://github.com/matrix-construct/tuwunel/blob/14499a865fe8d71a0b245590a7dbfcf42f4d94ed/src/service/globals/data.rs#L43-L54) failure here panicked. Both versions refuse startup. The [local check](TESTING.md#starting-with-a-stored-counter) requires a normal error and retains the original row.

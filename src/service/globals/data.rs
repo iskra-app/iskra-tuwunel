@@ -44,18 +44,18 @@ impl Data {
 	///
 	/// A fresh database starts at zero, making one the first dispatched sequence number.
 	///
-	/// # Panics
+	/// # Errors
 	///
-	/// Panics when the stored counter cannot be read or decoded.
-	pub(super) fn new(args: &crate::Args<'_>) -> Self {
+	/// Refuses startup if the stored counter cannot be read or decoded.
+	pub(super) fn new(args: &crate::Args<'_>) -> Result<Self> {
 		let db = args.db.clone();
 		let global = args.db["global"].clone();
-		let count =
-			Self::stored_count(global.get_blocking(COUNTER)).expect("initialize global counter");
+		let count = Self::stored_count(global.get_blocking(COUNTER))
+			.map_err(|error| err!(Database("Cannot initialize the global counter: {error}")))?;
 
 		let retires = Sender::new(count);
 
-		Self {
+		Ok(Self {
 			db: args.db.clone(),
 			global,
 			retires: retires.clone(),
@@ -64,7 +64,7 @@ impl Data {
 				Box::new(move |count| Self::store_count(&db, &db["global"], count)),
 				Box::new(move |count| Self::handle_retire(&retires, count)),
 			),
-		}
+		})
 	}
 
 	/// Waits for all sequence numbers dispatched at call time to retire.
@@ -188,12 +188,51 @@ pub async fn database_version_record(&self) -> Result<Handle<'_>> {
 
 #[cfg(test)]
 mod tests {
-	use std::io::{Error as IoError, ErrorKind as IoErrorKind};
+	use std::{
+		io::{Error as IoError, ErrorKind as IoErrorKind},
+		sync::Arc,
+	};
 
-	use tuwunel_core::{Err, Result};
+	use tuwunel_core::{Err, Result, config::Figment};
 	use tuwunel_database::Handle;
 
-	use super::Data;
+	use super::{COUNTER, Data};
+	use crate::{Args, OnceServices, Service, globals, test_utils::fixture};
+
+	#[tokio::test]
+	async fn invalid_counter_stops_service_initialization() -> Result {
+		let Some(fixture) = fixture(Figment::new()).await? else {
+			return Ok(());
+		};
+
+		let services = &fixture.services;
+		let args = Args {
+			db: &services.db,
+			server: &services.server,
+			services: &Arc::new(OnceServices::default()),
+		};
+		let global = &services.db["global"];
+		global.remove(COUNTER);
+		assert_eq!(globals::Service::build(&args)?.current_count(), 0);
+
+		for bytes in [b"bad".as_slice(), b"12345678\xff"] {
+			global.insert(COUNTER, bytes);
+			let failed = globals::Service::build(&args);
+			assert!(matches!(failed, Err(error) if !error.is_not_found()));
+			assert_eq!(global.get(COUNTER).await?.as_ref(), bytes);
+		}
+
+		let saved = 1_u64 << 40;
+		global.insert(COUNTER, saved.to_be_bytes());
+		let recovered = globals::Service::build(&args)?;
+		assert_eq!(recovered.current_count(), saved);
+		let dispatched = recovered.next_count();
+		assert_eq!(*dispatched, saved + 1);
+		drop(dispatched);
+		assert_eq!(recovered.current_count(), saved + 1);
+		assert_eq!(global.get(COUNTER).await?.as_ref(), (saved + 1).to_be_bytes());
+		Ok(())
+	}
 
 	#[test]
 	fn only_an_absent_counter_reads_as_zero() {

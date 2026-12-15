@@ -595,3 +595,11 @@ cargo +nightly fmt --all -- --check
 ```
 
 The macOS integration check passed both `short_id_allocation` and `short_mapping_retention` in isolation, all 29 selected service tests and nightly workspace formatting. The service run includes the tests for a read failure under the allocation lock, the global counter, rejoin placement and event visibility. The initial wider run was interrupted at link time under high system load. The longer command above includes the two isolated targets and the remaining integration checks for the combined storage changes. The bench command checks compilation only.
+
+### Starting with a stored counter
+
+At `3f4a13fa4` the [global service](../src/service/globals/mod.rs) stopped on a malformed counter by panicking. The [service construction test](../src/service/globals/data.rs) observed that panic on a three-byte row. It checks for a returned error and byte-for-byte retention of each malformed value, including a nine-byte value. A missing key starts at zero. After restoring a valid count above 32 bits the test allocates one permit and checks both the persistent and retired value after release. The fixture constructs the service directly against the open test store. It does not reboot the whole process.
+
+Use the [service test command](#persistent-identifiers) with `globals::` or run only `invalid_counter_stops_service_initialization`.
+
+The test passed with the returned startup error on macOS, including the read-back of the first new number after recovery. The [counter read test](../src/service/globals/data.rs) also passed. It distinguishes a missing row from an I/O failure of kind `NotFound`.
