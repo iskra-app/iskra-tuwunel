@@ -1,7 +1,7 @@
 use std::{
 	collections::{BTreeMap, BTreeSet},
+	convert::identity,
 	mem,
-	ops::Deref,
 	sync::Arc,
 };
 
@@ -11,8 +11,8 @@ use futures::{
 	pin_mut,
 };
 use ruma::{
-	AnyKeyName, DeviceId, KeyId, OneTimeKeyAlgorithm, OneTimeKeyId, OneTimeKeyName,
-	OwnedDeviceId, OwnedKeyId, OwnedOneTimeKeyId, OwnedRoomId, OwnedServerName, RoomId,
+	AnyKeyName, DeviceId, OneTimeKeyAlgorithm, OneTimeKeyId, OneTimeKeyName, OwnedDeviceId,
+	OwnedKeyId, OwnedOneTimeKeyId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId,
 	SigningKeyId, UInt, UserId,
 	encryption::{CrossSigningKey, DeviceKeys, OneTimeKey},
 	serde::{Base64, Raw, base64::Standard},
@@ -28,9 +28,9 @@ use tuwunel_core::{
 	itertools::Itertools,
 	smallvec::SmallVec,
 	utils::{
-		BoolExt, IterStream, ReadyExt,
+		BoolExt, IterStream, MutexMapGuard, ReadyExt,
 		result::{LogErr, NotFound},
-		stream::{BroadbandExt, TryIgnore},
+		stream::{BroadbandExt, TryIgnore, TryReadyExt},
 		to_canonical_object,
 	},
 	warn,
@@ -45,6 +45,7 @@ use super::device::DeviceLock;
 type Servers = SmallVec<[OwnedServerName; 1]>;
 type Signatures = SmallVec<[(String, String); 1]>;
 type KeyLocks = SmallVec<[DeviceLock; 3]>;
+type OneTimeKeysLock = MutexMapGuard<(OwnedUserId, OwnedDeviceId), ()>;
 type ParsedKey<'a> = (&'a Raw<CrossSigningKey>, String, &'a Arc<Map>);
 type ParsedKeys<'a> = SmallVec<[ParsedKey<'a>; 3]>;
 
@@ -106,9 +107,11 @@ enum SignatureAction {
 	Write(KeyRole, SignatureWrite),
 }
 
-/// MSC2732: row stored under `(user, device, algorithm)` in
-/// `userdeviceidalgorithm_fallback`. Fallback keys are not deleted on
-/// claim; the row is rewritten with `used = true`.
+/// An MSC2732 fallback key, stored under `(user, device, algorithm)` in
+/// `userdeviceidalgorithm_fallback`.
+///
+/// Fallback keys are not deleted on claim; the first claim rewrites the row
+/// with `used = true`.
 #[derive(Debug, Deserialize, Serialize)]
 struct FallbackEntry {
 	key_id: OwnedOneTimeKeyId,
@@ -116,10 +119,28 @@ struct FallbackEntry {
 	used: bool,
 }
 
+/// Borrows the key ID and key from the upload request.
+///
+/// The serialized fields must match [`FallbackEntry`], so stored uploads read
+/// back as one.
+#[derive(Serialize)]
+struct UploadedFallback<'a> {
+	key_id: &'a OneTimeKeyId,
+	key: &'a Raw<OneTimeKey>,
+	used: bool,
+}
+
 /// Row-key shape of `onetimekeyid4225_otk`: per-device pool keyed by
 /// upload-order count for MSC4225 ordering.
 type OtkRowKey<'a> = (&'a UserId, &'a DeviceId, u64, &'a OneTimeKeyId);
 
+/// Stores a device's newly uploaded one-time keys, skipping any it already
+/// holds.
+///
+/// Keys are taken in the map's order up to `limit`, an already held one counting
+/// toward it. The device's key lock is held from the duplicate check through the
+/// commit, so concurrent uploads of one key store it once. Without the MSC4225
+/// pool column nothing is stored.
 #[implement(super::Service)]
 pub async fn add_one_time_keys(
 	&self,
@@ -128,20 +149,57 @@ pub async fn add_one_time_keys(
 	keys: &BTreeMap<OwnedOneTimeKeyId, Raw<OneTimeKey>>,
 	limit: usize,
 ) -> Result {
+	let Some(otk) = self.db.onetimekeyid4225_otk.as_ref() else {
+		return Ok(());
+	};
+
+	let window_len = keys.len().min(limit);
+	let Some(window_end) = window_len
+		.checked_sub(1)
+		.and_then(|last| keys.keys().nth(last))
+	else {
+		return Ok(());
+	};
+
+	let _lock = self.lock_one_time_keys(user_id, device_id).await;
+	let prefix = (user_id, device_id, Interfix);
+	let held = otk
+		.keys_prefix(&prefix)
+		.ignore_err()
+		.ready_filter(|(.., id): &OtkRowKey<'_>| *id <= &**window_end)
+		.ready_filter_map(|(.., id)| keys.get_key_value(id).map(|(id, _)| id))
+		.map(Ok)
+		.ready_try_fold(BTreeSet::new(), |mut held, id| {
+			held.insert(id);
+
+			// The window's last distinct key ends the scan with the set as the error.
+			if held.len() < window_len { Ok(held) } else { Err(held) }
+		})
+		.unwrap_or_else(identity)
+		.await;
+
 	let mut txn = self.services.db.txn();
 	// Hold the oldest permit so the retirement frontier cannot pass this batch
 	// before commit.
 	let mut oldest_count = None;
 	let mut last_count = None;
 
-	for (id, key) in keys.iter().take(limit) {
-		let Ok(Some(count)) = self
-			.add_one_time_key(user_id, device_id, id, key, &mut txn)
+	let uploaded = keys
+		.iter()
+		.take(limit)
+		.filter(|(id, _)| !held.contains(id));
+
+	for (id, key) in uploaded {
+		let Ok(()) = self
+			.check_uploaded_key(user_id, device_id, id, key)
 			.await
 		else {
 			continue;
 		};
 
+		let count = self.services.globals.next_count();
+
+		stage_one_time_key(&mut txn, otk, (user_id, device_id, *count, id), key);
 		last_count = Some(*count);
 		oldest_count = oldest_count.or(Some(count));
 	}
@@ -156,19 +214,34 @@ pub async fn add_one_time_keys(
 	Ok(())
 }
 
+/// Locks one device's one-time and fallback keys against concurrent uploads and
+/// claims.
+///
+/// An upload checks the keys the device already holds and a claim reads the key
+/// it changes, so each acts on the keys only while no other upload or claim
+/// changes them.
 #[implement(super::Service)]
-pub async fn add_one_time_key(
+pub(super) async fn lock_one_time_keys(
 	&self,
 	user_id: &UserId,
 	device_id: &DeviceId,
-	one_time_key_key: &KeyId<OneTimeKeyAlgorithm, OneTimeKeyName>,
-	one_time_key_value: &Raw<OneTimeKey>,
-	txn: &mut Txn,
-) -> Result<Option<impl Deref<Target = u64> + Send + use<>>> {
-	let Some(otk) = self.db.onetimekeyid4225_otk.as_ref() else {
-		return Err!(Database("one-time-key column unavailable"));
-	};
+) -> OneTimeKeysLock {
+	let key = (user_id.to_owned(), device_id.to_owned());
 
+	self.updating_one_time_keys.lock(&key).await
+}
+
+/// Validates an uploaded one-time or fallback key before it is staged.
+///
+/// Its device must exist, and its JSON must parse as a key.
+#[implement(super::Service)]
+async fn check_uploaded_key(
+	&self,
+	user_id: &UserId,
+	device_id: &DeviceId,
+	key_id: &OneTimeKeyId,
+	key: &Raw<OneTimeKey>,
+) -> Result {
 	if !self.device_exists(user_id, device_id).await {
 		return Err!(Database(error!(
 			?user_id,
@@ -177,45 +250,32 @@ pub async fn add_one_time_key(
 		)));
 	}
 
-	if let Err(e) = one_time_key_value
-		.deserialize()
-		.map_err(Into::into)
-	{
-		debug_error!(
-			?one_time_key_key,
-			?one_time_key_value,
-			"Invalid one time key JSON submitted by client, skipping: {e}"
-		);
-
-		return Err(e);
-	}
-
-	// Racy dedup: two concurrent uploads of the same id can both pass this
-	// check and produce duplicate rows that persist until aged out by prune.
-	let prefix = (user_id, device_id, Interfix);
-	let already_present = otk
-		.keys_prefix(&prefix)
-		.ignore_err()
-		.ready_any(|(.., id): OtkRowKey<'_>| id == one_time_key_key)
-		.await;
-
-	if already_present {
-		return Ok(None);
-	}
-
-	let count = self.services.globals.next_count();
-
-	// MSC4225: RocksDB iterates the (user, device) prefix in count_be ascending
-	// order, so /keys/claim issues one-time keys in the order they were uploaded.
-	txn.put(
-		otk,
-		(user_id, device_id, *count, one_time_key_key.as_str()),
-		Json(one_time_key_value),
-	);
-
-	Ok(Some(count))
+	key.deserialize()
+		.map(drop)
+		.map_err(Error::from)
+		.inspect_err(|error| {
+			debug_error!(?key_id, ?key, %error, "Invalid key JSON submitted by client, skipping.");
+		})
 }
 
+/// Stages one uploaded key in the device's pool.
+///
+/// MSC4225: RocksDB iterates the (user, device) prefix in count_be ascending
+/// order, so /keys/claim issues one-time keys in the order they were uploaded.
+fn stage_one_time_key(
+	txn: &mut Txn,
+	otk: &Map,
+	(user_id, device_id, count, id): OtkRowKey<'_>,
+	key: &Raw<OneTimeKey>,
+) {
+	txn.put(otk, (user_id, device_id, count, id.as_str()), Json(key));
+}
+
+/// Stores a device's newly uploaded fallback keys, each replacing the device's
+/// key for its algorithm.
+///
+/// The device's key lock is held through the commit, so a claim reading the key
+/// meanwhile cannot write it back over the replacement.
 #[implement(super::Service)]
 pub async fn add_fallback_keys<'a, Keys>(
 	&self,
@@ -226,6 +286,8 @@ pub async fn add_fallback_keys<'a, Keys>(
 where
 	Keys: Iterator<Item = (&'a OneTimeKeyId, &'a Raw<OneTimeKey>)> + Send + 'a,
 {
+	let fallback = &self.db.userdeviceidalgorithm_fallback;
+	let _lock = self.lock_one_time_keys(user_id, device_id).await;
 	let mut txn = self.services.db.txn();
 	// Hold the oldest permit so the retirement frontier cannot pass this batch
 	// before commit.
@@ -233,13 +295,16 @@ where
 	let mut last_count = None;
 
 	for (id, key) in keys {
-		let Ok(count) = self
-			.add_fallback_key(user_id, device_id, id, key, &mut txn)
+		let Ok(()) = self
+			.check_uploaded_key(user_id, device_id, id, key)
 			.await
 		else {
 			continue;
 		};
 
+		let count = self.services.globals.next_count();
+
+		stage_fallback_key(&mut txn, fallback, (user_id, device_id, id), key);
 		last_count = Some(*count);
 		oldest_count = oldest_count.or(Some(count));
 	}
@@ -254,50 +319,25 @@ where
 	Ok(())
 }
 
-#[implement(super::Service)]
-pub async fn add_fallback_key(
-	&self,
-	user_id: &UserId,
-	device_id: &DeviceId,
-	one_time_key_key: &KeyId<OneTimeKeyAlgorithm, OneTimeKeyName>,
-	one_time_key_value: &Raw<OneTimeKey>,
+fn stage_fallback_key(
 	txn: &mut Txn,
-) -> Result<impl Deref<Target = u64> + Send + use<>> {
-	if !self.device_exists(user_id, device_id).await {
-		return Err!(Database(error!(
-			?user_id,
-			?device_id,
-			"User does not exist or device has no metadata."
-		)));
-	}
-
-	if let Err(e) = one_time_key_value
-		.deserialize()
-		.map_err(Into::into)
-	{
-		debug_error!(
-			?one_time_key_key,
-			?one_time_key_value,
-			"Invalid fallback key JSON submitted by client, skipping: {e}"
-		);
-
-		return Err(e);
-	}
-
-	let entry = FallbackEntry {
-		key_id: one_time_key_key.to_owned(),
-		key: one_time_key_value.clone(),
-		used: false,
-	};
-
-	let key = (user_id, device_id, one_time_key_key.algorithm());
-	let count = self.services.globals.next_count();
-
-	txn.put(&self.db.userdeviceidalgorithm_fallback, key, Json(&entry));
-
-	Ok(count)
+	fallback: &Map,
+	(user_id, device_id, key_id): (&UserId, &DeviceId, &OneTimeKeyId),
+	key: &Raw<OneTimeKey>,
+) {
+	txn.put(
+		fallback,
+		(user_id, device_id, key_id.algorithm()),
+		Json(UploadedFallback { key_id, key, used: false }),
+	);
 }
 
+/// Serves a device's fallback key for one algorithm and marks it used.
+///
+/// MSC2732: the key stays to be served again until the device replaces it. Only
+/// the first claim rewrites it, together with the mark that wakes the device's
+/// syncs. The read and the rewrite hold the device's key lock, so a claim never
+/// puts back a key an upload replaced meanwhile.
 #[implement(super::Service)]
 pub async fn take_fallback_key(
 	&self,
@@ -306,21 +346,43 @@ pub async fn take_fallback_key(
 	algorithm: &OneTimeKeyAlgorithm,
 ) -> Result<(OwnedKeyId<OneTimeKeyAlgorithm, OneTimeKeyName>, Raw<OneTimeKey>)> {
 	let key = (user_id, device_id, algorithm);
-	let entry: FallbackEntry = self
-		.db
-		.userdeviceidalgorithm_fallback
+	let fallback = &self.db.userdeviceidalgorithm_fallback;
+	let _lock = self.lock_one_time_keys(user_id, device_id).await;
+	let entry: FallbackEntry = fallback
 		.qry(&key)
 		.await
 		.deserialized::<Json<_>>()
 		.map(|Json(entry)| entry)
 		.map_err(|_| err!(Request(NotFound("No fallback key found"))))?;
 
-	let updated = FallbackEntry { used: true, ..entry };
-	self.db
-		.userdeviceidalgorithm_fallback
-		.put(key, Json(&updated));
+	let unused = entry.used.is_false();
+	let entry = FallbackEntry { used: true, ..entry };
 
-	Ok((updated.key_id, updated.key))
+	if unused {
+		let mark = self.services.globals.next_count();
+
+		self.claim_txn(user_id, *mark, |txn| txn.put(fallback, key, Json(&entry)))
+			.execute();
+
+		drop(mark);
+	}
+
+	Ok((entry.key_id, entry.key))
+}
+
+/// Stages a claim's change to a device's keys with the mark that announces it.
+///
+/// Both commit at once, so a sync the mark wakes reads the keys as changed.
+#[implement(super::Service)]
+fn claim_txn<Change>(&self, user_id: &UserId, count: u64, change: Change) -> Txn
+where
+	Change: FnOnce(&mut Txn),
+{
+	let mut txn = self.services.db.txn();
+
+	change(&mut txn);
+	txn.raw_put(&self.db.userid_lastonetimekeyupdate, user_id, count);
+	txn
 }
 
 /// Streams the algorithms of a device's fallback keys that no claim has used.
@@ -356,6 +418,12 @@ pub async fn last_one_time_keys_update(&self, user_id: &UserId) -> u64 {
 		.unwrap_or(0)
 }
 
+/// Claims a device's oldest one-time key of one algorithm, removing it from the
+/// pool.
+///
+/// The removal commits together with the mark that wakes the device's syncs,
+/// and a claim that finds no key writes neither. If the stored key fails to
+/// decode, the claim returns an error and the row stays deleted.
 #[implement(super::Service)]
 pub async fn take_one_time_key(
 	&self,
@@ -367,29 +435,28 @@ pub async fn take_one_time_key(
 		return Err!(Request(NotFound("No one-time-key found")));
 	};
 
-	let update_count = self.services.globals.next_count();
-	self.db
-		.userid_lastonetimekeyupdate
-		.insert(user_id, update_count.to_be_bytes());
+	let _lock = self.lock_one_time_keys(user_id, device_id).await;
 
+	// Taken before the scan, so the pool read is never older than the mark's count.
+	let mark = self.services.globals.next_count();
 	let prefix = (user_id, device_id, Interfix);
-	let _guard = self
-		.claiming_one_time_keys
-		.lock(&(user_id.to_owned(), device_id.to_owned()))
-		.await;
-
 	let one_time_keys = otk
 		.stream_prefix(&prefix)
 		.ignore_err()
 		.ready_filter(|(row, _): &(OtkRowKey<'_>, &[u8])| row.3.algorithm() == *key_algorithm);
 
 	pin_mut!(one_time_keys);
-	let ((user_id, device_id, count, id), val) = one_time_keys
+	let (row, val) = one_time_keys
 		.next()
 		.await
 		.ok_or_else(|| err!(Request(NotFound("No one-time-key found"))))?;
 
-	otk.del((user_id, device_id, count, id));
+	self.claim_txn(user_id, *mark, |txn| txn.del(otk, row))
+		.execute();
+
+	drop(mark);
+
+	let (.., id) = row;
 
 	Ok((id.into(), serde_json::from_slice(val)?))
 }

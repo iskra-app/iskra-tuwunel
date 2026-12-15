@@ -76,3 +76,14 @@ For a read-only database, Jason Volk's [`d0724f232`](https://github.com/matrix-c
 ## Membership requests
 
 Jason Volk's [`c94a0db13`](https://github.com/matrix-construct/tuwunel/commit/c94a0db13362bfe90c3985832a01a6cd00594724) retains request attribution across the join and knock routes. The [license](https://github.com/matrix-construct/tuwunel/blob/c94a0db13362bfe90c3985832a01a6cd00594724/LICENSE) has the same Apache-2.0 blob and the workspace declaration matches. All four source and fixture files match that revision. See the [request identity tests](TESTING.md#server-identity-for-joins-and-knocks) for the interpretation of the common endpoint tables.
+
+## One-time key ordering and synchronization
+
+The [seven commits following `14499a865`](https://github.com/matrix-construct/tuwunel/compare/14499a865fe8d71a0b245590a7dbfcf42f4d94ed...9c6bc456eecbf7c621a641f8656b2bd94f7aba93) are by Jason Volk. Before merging, we checked the Apache-2.0 workspace declaration and identical [license](https://github.com/matrix-construct/tuwunel/blob/9c6bc456eecbf7c621a641f8656b2bd94f7aba93/LICENSE) blob `a2b8feec0bf6da5b76c41e9c6fe5515c3048d8b3` at each revision.
+
+- [`00464b3b4`](https://github.com/matrix-construct/tuwunel/commit/00464b3b48e1ec3091dfb1acf97cd11b0d6a0b5c) and [`d229c611d`](https://github.com/matrix-construct/tuwunel/commit/d229c611de0b2f7b38b7ee50bf85c420618d33a2) update the MSC tables. The fork retains its [tested departure behavior](TESTING.md#device-departures-in-incremental-sync) in both MSC4543 rows.
+- [`65abe34d8`](https://github.com/matrix-construct/tuwunel/commit/65abe34d8637da2c2ca0d3d51ec8ad5e294f9735) groups the [one-time key tests](../src/service/users/tests/one_time_keys/mod.rs).
+- [`3af8f3d92`](https://github.com/matrix-construct/tuwunel/commit/3af8f3d921c81c73a3036cbe97c21bfa765ddd37) and [`ed1a86dbe`](https://github.com/matrix-construct/tuwunel/commit/ed1a86dbe5275e9425da21085096389b683a67cc) serialize concurrent uploads for one device and scan its existing pool at most once per upload.
+- [`17825df66`](https://github.com/matrix-construct/tuwunel/commit/17825df667e3ac374ba07af73e72043ed6c5b908) and [`9c6bc456e`](https://github.com/matrix-construct/tuwunel/commit/9c6bc456eecbf7c621a641f8656b2bd94f7aba93) serialize fallback claims against uploads and commit a sync mark with each claim that changes the keys.
+
+The [key service](../src/service/users/keys.rs) keeps the fork's device-list notification on join. The storage format and the sorting of previously uploaded keys stay unchanged.
