@@ -121,7 +121,132 @@ async fn equal_hash_state_delta_is_empty() -> Result {
 	Ok(())
 }
 
-/// An event without recorded state is judged by the room's current state, and
+/// A pending message has no timeline position or snapshot. Even a public
+/// room can supply a visibility fallback only once the message is placed.
+#[tokio::test]
+async fn pending_messages_do_not_inherit_public_visibility() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+	let services = &fixture.services;
+	let room = room_id!("!pending:localhost");
+	let owner = user_id!("@author:localhost");
+	let reader = user_id!("@reader:localhost");
+	let create = event_id!("$create:localhost");
+	let public = event_id!("$public:localhost");
+	let message = event_id!("$pending:localhost");
+	let shortroomid = services
+		.short
+		.get_or_create_shortroomid(room)
+		.await;
+
+	let events = [
+		(1, create, "m.room.create", "", json!({"creator": owner, "room_version": "10"})),
+		(
+			2,
+			public,
+			"m.room.history_visibility",
+			"",
+			json!({"history_visibility": "world_readable"}),
+		),
+	];
+	store_state(services, shortroomid, room, owner, &events);
+	let state = compress_states(services, &events).await;
+	save_room_state(services, room, Arc::new(state)).await?;
+
+	let content = json!({"msgtype": "m.text", "body": "waiting for history"});
+	let json = pdu_json(message, room, owner, "m.room.message", &content);
+	outlier(services, message, &json);
+	let event = services.timeline.get_outlier_pdu(message).await?;
+	let accessor = &services.state_accessor;
+	assert!(!accessor.user_can_see_event(reader, &event).await);
+	assert!(
+		!accessor
+			.try_user_can_see_event(reader, &event)
+			.await?
+	);
+
+	services.db["eventid_pduid"].insert(message.as_bytes(), [0xFF_u8]);
+	assert!(!accessor.user_can_see_event(reader, &event).await);
+	accessor
+		.try_user_can_see_event(reader, &event)
+		.await
+		.expect_err("bad position");
+
+	// Historical placement has no event snapshot either.
+	let position: RawPduId = PduId {
+		shortroomid,
+		count: PduCount::Backfilled(-1),
+	}
+	.into();
+	services.db["eventid_pduid"].insert(message.as_bytes(), position.as_bytes());
+	services.db["pduid_pdu"].raw_put(position, Json(json));
+	services.db["eventid_outlierpdu"].remove(message.as_bytes());
+	let event = services
+		.timeline
+		.get_non_outlier_pdu(message)
+		.await?;
+	assert!(accessor.user_can_see_event(reader, &event).await);
+	assert!(
+		accessor
+			.try_user_can_see_event(reader, &event)
+			.await?
+	);
+	Ok(())
+}
+
+/// A join supplies state with no local timeline position. Only the exact
+/// event in the snapshot may use the room's visibility, even for the
+/// reader's own membership.
+#[tokio::test]
+async fn pending_state_needs_the_installed_event_id() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+	let services = &fixture.services;
+	let room = room_id!("!remote:localhost");
+	let owner = user_id!("@author:localhost");
+	let reader = user_id!("@reader:localhost");
+	let visibility = event_id!("$visibility:localhost");
+	let installed = event_id!("$installed:localhost");
+	let pending = event_id!("$candidate:localhost");
+	let key = reader.as_str();
+	let kind = "m.room.member";
+	let events = [
+		(
+			1,
+			visibility,
+			"m.room.history_visibility",
+			"",
+			json!({"history_visibility": "world_readable"}),
+		),
+		(2, installed, kind, key, json!({"membership": "ban"})),
+	];
+	for (_, id, ty, state_key, content) in &events {
+		let event = with_state_key(pdu_json(id, room, owner, ty, content), state_key);
+		outlier(services, id, &event);
+	}
+	let state = compress_states(services, &events).await;
+	save_room_state(services, room, Arc::new(state)).await?;
+
+	let proposal = pdu_json(pending, room, reader, kind, &json!({"membership": "join"}));
+	outlier(services, pending, &with_state_key(proposal, key));
+	let accessor = &services.state_accessor;
+	for (id, expected) in [(installed, true), (visibility, true), (pending, false)] {
+		let event = services.timeline.get_outlier_pdu(id).await?;
+		assert_eq!(accessor.user_can_see_event(reader, &event).await, expected, "{id}");
+		assert_eq!(
+			accessor
+				.try_user_can_see_event(reader, &event)
+				.await?,
+			expected,
+			"{id}"
+		);
+	}
+	Ok(())
+}
+
+/// A placed event without recorded state is judged by the room's current state, and
 /// one whose recorded state cannot be read is hidden.
 ///
 /// A message stored without a snapshot, as a backfilled event is, sits in a

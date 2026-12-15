@@ -45,6 +45,12 @@ On a hit, the [single-predecessor path](../src/service/rooms/event_handler/state
 
 When local resolution cannot reconstruct the preceding snapshot, [state assembly](../src/service/rooms/event_handler/fetch_state.rs) requests the peer's state IDs. The shared [auth fetcher](../src/service/rooms/event_handler/fetch_auth.rs) may return an unordered subset. Assembly therefore compares its results with the distinct advertised IDs before interning state keys. Missing dependencies defer the upgrade. Duplicate copies of one ID collapse to one request, while two different events for the same key still invalidate the snapshot. See the [security boundary](SECURITY.md#state-fetched-across-a-history-gap).
 
+### Visibility while a message is pending
+
+[Room event reads](../src/api/client/room/event.rs) can find an outlier by ID while federation is still resolving its predecessors. The [visibility check](../src/service/rooms/state_accessor/user_can.rs) uses the event's snapshot when present. Without a snapshot, a non-state event must have a timeline position before current room state can decide access. This keeps the fallback available to older backfilled messages. A remote join supplies state events without timeline positions. These can use the fallback only when the room holds the exact event ID at the matching type and state key. The lookup and visibility decision use the same snapshot. A candidate for the same key cannot rely on its own proposed membership.
+
+A normal placement can commit between the first snapshot read and the position lookup. On that path the reader checks for the committed snapshot again before falling back. Backfill positions have no corresponding snapshot. An ordinary event with its own snapshot incurs no extra lookup.
+
 ### Device tracking after an interval offline
 
 The [key changes route](../src/api/client/keys/get_key_changes.rs) reads the user and room change streams for `(from, to]` and checks current sharing once per distinct peer. The [users service](../src/service/users/device_lists.rs) computes departures from the existing timeline snapshots and the requesting user's retained memberships. It needs no new database rows. A departure affects peers who shared an encrypted room at the start. In a retained room, only replaced or removed state entries can lose a join.

@@ -189,6 +189,12 @@ git diff -U0 --color --shortstat "$result_dst" | (grep "$run" || true)
 
 if test "${baseline_gate:-1}" = "1"; then
 	git diff --quiet --exit-code "$result_dst"
+	# A status comparison alone cannot distinguish the final client read
+	# from earlier timeline, membership or state-fetch failures.
+	if test "${flavor:-}" = "complement" && grep -Fq '"Action":"fail","Test":"TestGapFillingDeepChain"' "$result_dst"; then
+		LC_ALL=C grep -F '"Test":"TestGapFillingDeepChain"' "$output_dst" \
+			| awk -f tests/complement/check-gap-visibility.awk
+	fi
 	echo -e "\033[1;42;30mACCEPT\033[0m"
 else
 	printf 'interop results: %s pass, %s fail, %s skip -> %s\n' \

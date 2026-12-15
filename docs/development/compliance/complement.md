@@ -4,10 +4,10 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 
 ## Counts
 
-- Test groups: 229. Passing: **89.5%**
-  - ✅ `pass`: 205
+- Test groups: 229. Passing: **89.1%**
+  - ✅ `pass`: 204
   - 🟨 `some`: 5
-  - 🟥 `fail`: 19
+  - 🟥 `fail`: 20
   - ⬛ `skip`: 0
 
 - Subtests: 643. Passing: **85.7%**
@@ -76,7 +76,7 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | 🟥 | – | `FilterMessagesByRelType` |
 | ✅ | – | `ForwardExtremityPrune` |
 | ✅ | – | `GapFillingAuthorizedStateEvent` |
-| ✅ | – | `GapFillingDeepChain` |
+| 🟥 | – | `GapFillingDeepChain` |
 | ✅ | – | `GapFillingDroppedStateEventDependents` |
 | ✅ | – | `GapFillingForkResolution` |
 | ✅ | 2/0/0 | `GapFillingManufacturedGapSoftFail` |

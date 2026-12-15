@@ -22,7 +22,7 @@ use tuwunel_core::{
 		BoolExt, FutureBoolExt, OptionExt, future::TryExtExt, result::NotFound, time::now_millis,
 	},
 };
-use tuwunel_matrix::{Event, PduCount, StateKey, pdu::PduBuilder};
+use tuwunel_matrix::{Event, EventTypeExt, PduCount, StateKey, pdu::PduBuilder};
 
 use super::StateView;
 use crate::rooms::{short::ShortStateHash, state::RoomMutexGuard};
@@ -111,8 +111,8 @@ pub async fn user_can_redact(
 
 /// Reports whether a user may see an event under its historical visibility.
 ///
-/// An event without recorded state, such as a room's create event or a
-/// backfilled event, is judged by the room's current state instead; it is
+/// A placed event or an installed state event without its own snapshot,
+/// such as a backfilled message or a remote create, uses current state. It is
 /// hidden when the room has none, as it is when the event's state cannot be
 /// read. Missing or invalid history visibility defaults to `shared`, whose
 /// decision also accounts for the user's membership intervals around the
@@ -197,28 +197,74 @@ where
 
 /// Selects the snapshot an event's visibility is judged against.
 ///
-/// That is the event's own, or the room's current state for an event recorded
-/// without one, and `None` when the room has no state either. Only a missing
-/// snapshot falls back, so a failed read cannot widen access.
+/// A join can supply state that never enters our timeline. Without an
+/// event snapshot or a position only the exact event in installed state
+/// can inherit the room's visibility.
 #[implement(super::Service)]
 async fn event_snapshot<Pdu>(&self, pdu: &Pdu) -> Result<Option<Snapshot>>
 where
 	Pdu: Event,
 {
 	let state = &self.services.state;
-	let Some(shortstatehash) = state
+	if let Some(shortstatehash) = state
 		.pdu_shortstatehash(pdu.event_id())
 		.await
 		.present()?
-	else {
-		return state
-			.get_room_shortstatehash(pdu.room_id())
-			.map_ok(|shortstatehash| Snapshot { shortstatehash, recorded: false })
-			.await
-			.present();
+	{
+		return Ok(Some(Snapshot { shortstatehash, recorded: true }));
+	}
+
+	self.snapshot_fallback(pdu).await
+}
+
+/// Uses one current snapshot for both the state lookup and visibility.
+#[implement(super::Service)]
+#[cfg_attr(debug_assertions, tuwunel_core::async_noinline)]
+async fn snapshot_fallback<'a, Pdu>(&'a self, pdu: &'a Pdu) -> Result<Option<Snapshot>>
+where
+	Pdu: Event + 'a,
+{
+	let id = pdu.event_id();
+	let state = &self.services.state;
+	let position = self.services.timeline.pdu_position(id).await?;
+	let unplaced = match position.pdu_id(id)? {
+		| None => {
+			let Some(key) = pdu.state_key() else {
+				return Ok(None);
+			};
+			Some(pdu.kind().with_state_key(key))
+		},
+		| Some(row) => {
+			// A live append can commit between the snapshot and position reads.
+			// Backfilled positions have no accompanying snapshot to recheck.
+			if matches!(row.pdu_count(), PduCount::Normal(_))
+				&& let Some(shortstatehash) = state.pdu_shortstatehash(id).await.present()?
+			{
+				return Ok(Some(Snapshot { shortstatehash, recorded: true }));
+			}
+			None
+		},
 	};
 
-	Ok(Some(Snapshot { shortstatehash, recorded: true }))
+	let Some(shortstatehash) = state
+		.get_room_shortstatehash(pdu.room_id())
+		.await
+		.present()?
+	else {
+		return Ok(None);
+	};
+
+	if let Some((kind, key)) = unplaced {
+		let installed = self
+			.state_get_id(shortstatehash, &kind, &key)
+			.await
+			.present()?;
+		if installed.as_deref() != Some(id) {
+			return Ok(None);
+		}
+	}
+
+	Ok(Some(Snapshot { shortstatehash, recorded: false }))
 }
 
 /// Checks the value a change of history visibility sets, when the value before

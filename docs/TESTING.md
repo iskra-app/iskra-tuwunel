@@ -409,3 +409,65 @@ On macOS, all 239 selected service tests passed. The [four new tests](../src/ser
 The all-features nightly Linux ARM64 image (manifest `6a087a66185bfed9afe5d3d8706e61bf5aebecfefda9eebceb09576958423bed`) passed 43 out of 43 focused rows, including the stock 20-message rejoin. All four independent cases passed, with 9 and 52 messages in order for the returning user, and only the original history available to the member who stayed away. The previously hidden messages in the two restrictive cases remained hidden.
 
 The [full run](#complement) with `complement_baseline_gate=0 complement_results_dir=target/complement-gap-full bash docker/complement.sh` produced 757 pass / 108 fail / 8 skip on 873 rows. There were 206 pass and 24 fail at the top level, and 551 pass / 84 fail / 8 skip below it. Of 229 groups, 205 passed, 5 had mixed results and 19 failed. The only changes from `4532ef973` were the rejoin, its nested request-limit case and `TestMessagesOverFederation` moving to pass. SHA-256 of `results.jsonl` was `1e859872962726e0f49084c6852e73e6e2835da64d0858218fe3f8927c940486`.
+
+### Pending message visibility
+
+[Client event reads](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv3roomsroomideventeventid) require permission and use HTTP 404 when an event is unavailable. The [federation checks](https://spec.matrix.org/v1.19/server-server-api/#checks-performed-on-receipt-of-a-pdu) include authorization against the state before an event. [Synapse's client filter](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/visibility.py#L432-L453) normally excludes outliers and has a separate case for the requesting user's own membership.
+
+The [service test](../src/service/rooms/state_accessor/user_can/tests.rs) uses a world-readable room. At `3d2eebeb7` the first assertion failed. It expects no visibility for a pending message. The same test distinguishes a damaged position from an absent one, then checks the backfilled copy of the message. A second test gave two membership events the same key. Initially both were readable. Only the installed event should be visible. The [peer test](../tests/complement/pending_message_test.go) checks the observable transition from pending to accepted using signed transactions against a disposable room. Use the [standalone command](#state-across-a-history-gap) with `-run="^TestIskra(PendingMessageVisibility|InstalledAndRejectedState)$"` and input `tests/complement/pending_message_test.go`.
+
+```sh
+git log -1 -S 'pending_messages_do_not_inherit_public_visibility' --format=%H -- src/service/rooms/state_accessor/user_can/tests.rs
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 cargo +stable test --locked --no-default-features -p tuwunel_service --config 'profile.test.package.tuwunel_service.debug=0' \
+  --lib --jobs 1 -- rooms::state_accessor::user_can:: rooms::event_handler:: rooms::timeline::rejoin:: --test-threads=2
+cargo +stable clippy --locked --no-default-features -p tuwunel_service --tests --jobs 1 --profile test
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 cargo +stable test --locked --no-default-features -p tuwunel \
+  --config 'profile.test.package.tuwunel_service.debug=0' --config 'profile.test.package.tuwunel_api_client.debug=0' --jobs 1 \
+  --test state_local_build --test sync_history_visibility --test peek_events_visibility --test federation_room_event_binding \
+  --test federation_rejected_prev --test federation_prev_event_room --test federation_timestamp_access --test sticky_events
+CI=true docker/bake.sh complement-testee
+complement_baseline_gate=0 complement_results_dir=target/complement-vis-focused \
+  bash docker/complement.sh '^Test(GapFilling.*|FetchHistorical.*|MessagesOverFederation|GetMissingEventsGapFilling|InboundCanReturnMissingEvents|SharedHistoryAfterLeaving|LeaveEventVisibility|RoomMessagesLazyLoading.*|InboundFederationRejectsEventsWithRejectedAuthEvents|MSC4284PolicyServer|RoomEvent.*|Sticky.*|MSC4354.*|RoomContext.*|ArchivedRoomsHistory|EventVisibility.*|RoomReadMarkers|MSC4297StateResolutionV2_1.*)$'
+```
+
+The native suite passed all 104 selected service tests and all eight HTTP targets. The position test now checks a negative backfill count and a damaged mapping. Both visibility entry points reject the unplaced message. The checked variant distinguishes an unreadable position from an absent one. Stable Clippy reported only the existing manifest notices about the nightly Cargo feature. Nightly rustfmt, gofmt and Bash syntax checks passed. ShellCheck reported the same 13 diagnostics on the shared runner as before the change.
+
+Both the [published control](#published-upstream-control) and `3d2eebeb7` returned HTTP 200 for the pending message twice, before and after the predecessor arrived. It had yet to be processed again. The initial sync interval correctly omitted it, and a private read receipt returned HTTP 404. The fixture then resends the original event, checks HTTP 200 for both the read and the receipt, and compares the two event IDs in sync order.
+
+#### Rejected events in the deep-chain test
+
+[Matrix rejection](https://spec.matrix.org/v1.19/server-server-api/#rejection) allows an authorized successor while withholding a rejected event from clients. [TestGapFillingDeepChain](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/federation_room_state_local_build_test.go#L420-L555) in the pinned Complement fork checks a ban, an attempted rejoin, three unauthorized messages and the remaining history. It verifies all allowed events in the timeline, the membership after the ban and a different user's successful join. Its final loop also requires HTTP 200 on a client read for each rejected event. The server follows the rejection rule. The original loop remains in the suite and its failure is recorded.
+
+The [extra check](../tests/complement/check-gap-visibility.awk) runs after the ordinary result comparison for this pinned failure. It requires the history and both membership reads to succeed. It rejects a timeline mismatch, an unexpected request, an extra event read or a failure other than the documented HTTP 404 at the final loop. Review it when changing the Complement pin. The separate `TestIskraInstalledAndRejectedState` checks direct reads of accepted state from a remote join, a ban, a rejected membership between two rejected messages, and an authorized successor. It also checks the exact incremental sync and current membership.
+
+The published control returned HTTP 200 on all three rejected events in the independent test. A build checking only non-state events still returned HTTP 200 for the rejected membership. The final image (`sha256:235dc4d6166ee543a1dfb36eefad9e74c91fc913572c258df09cef2ba5d736c0`) passed both independent tests. All three denials had HTTP 404 and `M_NOT_FOUND`. Creation, installed membership, the ban and the authorized successor were readable by ID, and the incremental sync contained only the ban and the successor.
+
+The focused run produced 57 passes, one failure and the existing skip for the empty incremental archive. The guard accepted the actual deep-chain log and rejected the intermediate build where the client first read the rejected membership successfully. It also rejected 15 synthetic variations covering missing requests, earlier non-fatal assertions, a second event read, a different failure site or the wrong status or error code.
+
+```sh
+LC_ALL=C grep -F '"Test":"TestGapFillingDeepChain"' target/complement-vis-focused/logs.jsonl \
+  | awk -f tests/complement/check-gap-visibility.awk
+complement_baseline_gate=0 complement_results_dir=target/complement-vis-full \
+  bash docker/complement.sh
+cmp tests/complement/results.jsonl target/complement-vis-full/results.jsonl
+```
+
+The ARM64 nightly all-features run on `3d2eebeb7` with this visibility change returned 756 passes, 109 failures and 8 skips across 873 records. The only status change was `TestGapFillingDeepChain` from pass to fail. The guard passed on the full log as well. The 230 parent rows had 205 passes and 25 failures. The 643 subtest rows stayed at 551 passes, 84 failures and 8 skips. Of 229 groups, 204 passed fully, 5 partially and 20 failed. SHA-256 of the committed result file at this change was `9edbfa0b8ba8310c271c599e6d97c963b5cff981bc512d81f86a1c4dc322d918`.
+
+Use the repository's [CI reducer](../.github/workflows/summarise/complement_metrics.py) on the per-testee exit snapshots. Numbers below describe the test binaries under Complement. Each process runs a different fixture. This is a resource check, with no inference about steady-state memory or latency under production load.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.github/workflows/summarise python3 -S - <<'PY'
+from pathlib import Path
+import complement_metrics as m
+for name in ['gap-full', 'vis-full']:
+    rows, _ = m.load_tar(Path(f'target/complement-{name}/runtime_metrics.tar.zst'))
+    s = m.aggregate(rows)
+    print(name, len(rows), s['maxrss_kb_median'], s['maxrss_kb_p95'], s['cpu_total_us_median'])
+PY
+```
+
+| ARM64 run | Processes | Median peak RSS (KiB) | p95 peak RSS (KiB) | Median CPU time (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| `gap-full` | 281 | 142856 | 158848 | 207846 |
+| `vis-full` | 281 | 143560 | 159036 | 196911 |
