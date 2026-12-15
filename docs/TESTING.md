@@ -683,6 +683,23 @@ The ARM64 testee built from `c0ed14614` (nightly test profile, all features, man
 
 Across the 281 process samples in each runtime archive, median peak RSS was 142,880 KiB (previously 144,296) and p95 was 155,732 KiB (156,008). Maximum RSS rose from 174,140 to 208,888 KiB in different cases. The new high came from `TestPartialStateJoin/PartialStateJoinSyncsUsingOtherHomeservers`. Total recorded CPU time rose from 120.93 to 135.00 seconds, including 30.55 versus 24.41 seconds on the MSC4297 conflicted subgraph. These are single full test runs on a shared machine. Use repeated matched workloads before attributing a cost to the storage change.
 
+#### Paired measurements of the two largest cases
+
+We repeated both cases three times on each of the **same images**, with `complement_parallel=1`, `complement_shuffle=off` and the filter below. The order was previous, current, current, previous, previous, current. Use the ARM64 environment from the [full run](#complement), a distinct `complement_results_dir` for every run and the [metrics reader](../.github/workflows/summarise/complement_metrics.py) on each `runtime_metrics.tar.zst`.
+
+```sh
+complement_results_dir="target/complement-${sample:?select the image and name this sample}" \
+  complement_parallel=1 complement_shuffle=off complement_baseline_gate=0 \
+  bash docker/complement.sh '^Test(MSC4297StateResolutionV2_1_includes_conflicted_subgraph|PartialStateJoin)$/^PartialStateJoinSyncsUsingOtherHomeservers$'
+```
+
+| Revision | MSC4297 CPU, seconds | MSC4297 peak RSS, KiB | Partial join maximum RSS over its three processes, KiB |
+| --- | --- | --- | --- |
+| `af38b939b` | 23.11 / 23.26 / 24.89 | 155,952 / 160,012 / 159,496 | 144,620 / 148,528 / 144,568 |
+| `c0ed14614` | 23.19 / 23.21 / 24.14 | 157,460 / 157,736 / 160,484 | 144,256 / 142,288 / 138,740 |
+
+The MSC4297 test passed six times. The known partial-state failure persisted in all six runs. Median CPU time for the conflicted subgraph was 23.26 vs 23.21 seconds. The partial join did not reproduce the single high RSS value. These measurements do not explain all of the CPU difference across the full suite.
+
 ### Concurrent uploads and claims
 
 The [Matrix key rules](https://spec.matrix.org/v1.19/client-server-api/#one-time-and-fallback-keys) require single use of each one-time key and allow a fallback once the pool runs out. [MSC2732](https://github.com/matrix-org/matrix-spec-proposals/pull/2732) and [MSC4225](https://github.com/matrix-org/matrix-spec-proposals/pull/4225) were merged. The latter covers order **between uploads**. It does not impose an order on keys sent in one request. [Synapse](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/storage/databases/main/end_to_end_keys.py#L1268-L1310) consumes individual keys and [records first use](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/storage/databases/main/end_to_end_keys.py#L1398-L1436) of a fallback.
