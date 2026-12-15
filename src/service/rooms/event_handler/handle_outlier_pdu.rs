@@ -41,9 +41,28 @@ struct AuthEvent {
     name = "outlier",
     level = "debug",
     skip_all,
-    fields(lev = %recursion_level)
+    fields(lev = %eval.recursion_level)
 ))]
 pub(super) async fn handle_outlier_pdu(
+	&self,
+	eval: Eval<'_>,
+	pdu_json: CanonicalJsonObject,
+) -> Result<(PduEvent, CanonicalJsonObject)> {
+	let (event, pdu_json) = self.check_outlier_pdu(eval, pdu_json).await?;
+
+	// 7. Persist the event as an outlier.
+	self.services
+		.timeline
+		.add_outlier_unless_accepted(event.event_id(), &pdu_json)
+		.await?;
+
+	Ok((event, pdu_json))
+}
+
+/// Run the receive checks without publishing the accepted copy. Rejoin
+/// history commits the whole verified chain together or leaves it absent.
+#[implement(super::Service)]
+pub(super) async fn check_outlier_pdu(
 	&self,
 	eval @ Eval {
 		room_id,
@@ -153,12 +172,6 @@ pub(super) async fn handle_outlier_pdu(
 	}
 
 	trace!("Validation successful.");
-
-	// 7. Persist the event as an outlier.
-	self.services
-		.timeline
-		.add_outlier_unless_accepted(event.event_id(), &pdu_json)
-		.await?;
 
 	Ok((event, pdu_json))
 }

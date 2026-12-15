@@ -13,6 +13,7 @@ mod pdus;
 mod prev_content;
 mod purge;
 mod redact;
+mod rejoin;
 mod related;
 
 #[cfg(test)]
@@ -62,6 +63,7 @@ pub(crate) use self::{
 	append::{Incoming, IncomingState, JoinState},
 	checked::{Mapped, Position},
 	redact::Restoration,
+	rejoin::RejoinHistory,
 };
 pub use self::{
 	backfill::Backfilled,

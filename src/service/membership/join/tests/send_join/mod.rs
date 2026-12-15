@@ -797,7 +797,13 @@ async fn complete_join(
 
 	services
 		.membership
-		.append_remote_join(&pdu, event, state.clone(), &state_lock)
+		.append_remote_join(
+			&pdu,
+			event,
+			state.clone(),
+			server_name!("remote.example"),
+			&state_lock,
+		)
 		.await?;
 
 	Ok(())

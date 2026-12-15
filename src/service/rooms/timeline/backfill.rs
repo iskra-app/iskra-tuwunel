@@ -953,7 +953,18 @@ pub(super) fn backfill_txn(
 	pdu: &PduEvent,
 	json: &CanonicalJsonObject,
 ) -> Txn {
-	let mut txn = self.db.db.txn();
+	self.stage_history(self.db.db.txn(), pdu_id, pdu, json)
+}
+
+/// Stage a historical event without scheduling live delivery.
+#[implement(super::Service)]
+pub(super) fn stage_history(
+	&self,
+	mut txn: Txn,
+	pdu_id: &RawPduId,
+	pdu: &PduEvent,
+	json: &CanonicalJsonObject,
+) -> Txn {
 	let event_id = pdu.event_id();
 
 	txn.raw_put(&self.db.pduid_pdu, pdu_id, Json(json));

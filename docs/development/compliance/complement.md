@@ -4,15 +4,15 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 
 ## Counts
 
-- Test groups: 229. Passing: **89.1%**
-  - ✅ `pass`: 204
-  - 🟨 `some`: 6
+- Test groups: 229. Passing: **89.5%**
+  - ✅ `pass`: 205
+  - 🟨 `some`: 5
   - 🟥 `fail`: 19
   - ⬛ `skip`: 0
 
-- Subtests: 643. Passing: **85.4%**
-  - ✅ `pass`: 549
-  - 🟥 `fail`: 86
+- Subtests: 643. Passing: **85.7%**
+  - ✅ `pass`: 551
+  - 🟥 `fail`: 84
   - ⬛ `skip`: 8
 
 ## All Top-Level Tests
@@ -154,7 +154,7 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | 4/0/0 | `MediaWithoutFileNameCSMediaV1` |
 | 🟨 | 3/2/0 | `MembersLocal` |
 | 🟥 | – | `MembershipOnEvents` |
-| 🟨 | 3/2/0 | `MessagesOverFederation` |
+| ✅ | 5/0/0 | `MessagesOverFederation` |
 | ✅ | – | `NetworkPartitionOrdering` |
 | ✅ | – | `NotPresentUserCannotBanOthers` |
 | ✅ | – | `OlderLeftRoomsNotInLeaveSection` |

@@ -106,6 +106,9 @@ pub(crate) struct IncomingState<'a> {
 /// its digest; its membership replay, the join's association and snapshot, and
 /// the room's state pointer commit with the join.
 pub(crate) struct JoinState<'a> {
+	/// Historical messages to insert before the join, with all evaluation guards.
+	pub(crate) history: &'a super::RejoinHistory,
+
 	/// The room's snapshot under the lock, the first transition's parent; none
 	/// for a first join.
 	pub(crate) committed: Option<ShortStateHash>,

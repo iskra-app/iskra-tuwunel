@@ -165,12 +165,20 @@ pub(super) async fn stage_install<'a>(
 				.await,
 		| Install::Join(join) => {
 			// Push's view is spent; the staging's await carries only its inputs.
-			let JoinState { local, replay, joins, .. } = *join;
+			let JoinState {
+				local, replay, joins, history, before, ..
+			} = *join;
 
 			drop(joins);
 
-			self.stage_join(txn, local, replay, member_recounts)
-				.await
+			let (txn, earliest) = self.stage_rejoin_history(txn, history, shortroomid, before);
+			let (txn, mut installed) = self
+				.stage_join(txn, local, replay, member_recounts)
+				.await;
+
+			// A reader's watermark must not pass the gap before the whole write.
+			installed.count = earliest.or(installed.count);
+			(txn, installed)
 		},
 		| Install::Local(state) => {
 			let (txn, StagedState { shortstatehash, count }) =

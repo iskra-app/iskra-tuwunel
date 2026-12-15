@@ -155,6 +155,57 @@ pub async fn handle_incoming_pdu<'a>(
 		return Ok(Some((pdu_id, false)));
 	}
 
+	let create_event = self
+		.check_incoming_room(origin, room_id, &pdu)
+		.await?;
+	self.handle_admitted(Admitted {
+		origin,
+		room_id,
+		event_id,
+		pdu,
+		create_event,
+		unsigned: None,
+		is_timeline_event,
+	})
+	.await
+}
+
+/// Verify an event from a gap between two identical state snapshots.
+/// All auth events must already be readable here. Do not fetch a peer's
+/// additional dependencies under the joining room's state lock.
+#[implement(super::Service)]
+pub(crate) async fn admit_rejoin_message(
+	&self,
+	origin: &ServerName,
+	room_id: &RoomId,
+	event_id: &EventId,
+	pdu: CanonicalJsonObject,
+) -> Result<(PduEvent, CanonicalJsonObject)> {
+	let create = self
+		.check_incoming_room(origin, room_id, &pdu)
+		.await?
+		.ok_or_else(|| err!(Request(NotFound("Missing room on rejoin"))))?;
+	let version = from_create_event(&create)?;
+	let eval = Eval {
+		origin,
+		room_id,
+		event_id,
+		room_version: &version,
+		create_event_id: create.event_id(),
+		recursion_level: 0,
+		auth_events_known: true,
+	};
+
+	self.check_outlier_pdu(eval, pdu).await
+}
+
+#[implement(super::Service)]
+async fn check_incoming_room(
+	&self,
+	origin: &ServerName,
+	room_id: &RoomId,
+	pdu: &CanonicalJsonObject,
+) -> Result<Option<PduEvent>> {
 	let is_disabled = self
 		.services
 		.metadata
@@ -163,7 +214,7 @@ pub async fn handle_incoming_pdu<'a>(
 
 	let origin_acl_check = self.acl_check(origin, room_id);
 
-	let sender = sender(&pdu)?;
+	let sender = sender(pdu)?;
 	let sender_acl_check = sender
 		.server_name()
 		.ne(origin)
@@ -183,16 +234,7 @@ pub async fn handle_incoming_pdu<'a>(
 		return Err!(Request(Forbidden("Federation of this room is disabled by this server.")));
 	}
 
-	self.handle_admitted(Admitted {
-		origin,
-		room_id,
-		event_id,
-		pdu,
-		create_event,
-		unsigned: None,
-		is_timeline_event,
-	})
-	.await
+	Ok(create_event)
 }
 
 /// Handle an event this server built once a federation handshake completed it.

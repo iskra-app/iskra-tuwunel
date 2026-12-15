@@ -41,3 +41,9 @@ Review the cost of first contact for users who share many rooms and the ordering
 ### Reading an archived room
 
 For [filtered timelines](ARCHITECTURE.md#filtered-archived-timelines), select the start of legacy state within the authorized window. The departure still bounds the timeline, its pagination cursor and the end-state lookup. The archive retains its special checks for forgotten rooms and users who never joined. A filtered page can be empty, so test its cursor against later messages as well as checking both forms of state. Review these visibility boundaries before deployment.
+
+### History at a remote rejoin
+
+The [rejoin check](../src/service/rooms/timeline/rejoin.rs) runs only after the join passes authorization against the admitted response. Treat the response order, claimed event IDs and timestamps as untrusted. Each predecessor must be bound to the same room and the complete path must be anchored locally. Reject a branch, a duplicate, a state event or an unconnected extra. Retain the usual checks for blocked servers, content hashes, signatures and declared auth. Require a second successful authorization against the matching historical state. A missing auth dependency, an inconclusive policy check, a failed read or a soft-failed event prevents placement.
+
+A failed attempt leaves the gap. A valid rejoin can still succeed. The verified messages stay out of readable outlier storage while the batch is checked. An earlier placement wins. Read-time visibility continues to use each event's state and its position relative to a user's departure. Independently review concurrency with purge, redactions, state replacement, the cost of delayed peer replies under the join locks, and behavior on cancellation before deploying.

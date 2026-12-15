@@ -12,7 +12,7 @@ use futures::{
 };
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, EventId, OwnedEventId, OwnedServerName, OwnedUserId,
-	RoomId, RoomOrAliasId, RoomVersionId, UserId,
+	RoomId, RoomOrAliasId, RoomVersionId, ServerName, UserId,
 	api::{error::ErrorKind, federation},
 	canonical_json::to_canonical_value,
 	events::{
@@ -57,7 +57,7 @@ use crate::{
 		short::ShortStateHash,
 		state::{Events, IdMapState, RoomMutexGuard},
 		state_compressor::{CompressedState, HashSetCompressStateEvent},
-		timeline::{JoinState, RawPduId},
+		timeline::{JoinState, RawPduId, RejoinHistory},
 	},
 };
 
@@ -468,18 +468,12 @@ async fn join_remote(
 	.boxed() // cold arm: remote-join auth check
 	.await?;
 
-	let _event = self
-		.services
-		.timeline
-		.claim_event(&event_id)
-		.await?;
-
 	info!(
 		event_id = %parsed_join_pdu.event_id,
 		"Appending new room join event..."
 	);
 
-	self.append_remote_join(&parsed_join_pdu, join_event, state, &state_lock)
+	self.append_remote_join(&parsed_join_pdu, join_event, state, &remote_server, &state_lock)
 		.await?;
 
 	info!("Set final room state for new room.");
@@ -1006,6 +1000,7 @@ async fn append_remote_join<'a>(
 	pdu: &'a Pdu,
 	pdu_json: CanonicalJsonObject,
 	state: HashMap<u64, OwnedEventId>,
+	via: &'a ServerName,
 	state_lock: &'a RoomMutexGuard,
 ) -> Result<RawPduId> {
 	info!(events = state.len(), "Compressing state from send_join...");
@@ -1016,9 +1011,6 @@ async fn append_remote_join<'a>(
 		.collect()
 		.await;
 
-	// The response's event IDs, as large as the room's state, before the write.
-	drop(state);
-
 	// The first transition's parent, and the pre-join snapshot's diff base.
 	let committed = self
 		.services
@@ -1028,11 +1020,23 @@ async fn append_remote_join<'a>(
 		.await?;
 
 	debug!("Saving compressed state...");
-	let HashSetCompressStateEvent { shortstatehash: before, added, .. } = self
+	// Drop the large response map before saving a first join's snapshot.
+	let state = committed.map(|_| state);
+	let HashSetCompressStateEvent { shortstatehash: before, added, removed } = self
 		.services
 		.state_compressor
 		.save_state_on(Arc::new(compressed), committed)
 		.await?;
+
+	let unchanged = added.is_empty() && removed.is_empty();
+	drop(removed);
+
+	let history = self
+		.services
+		.timeline
+		.claim_remote_join(pdu, via, before, state.as_ref().filter(|_| unchanged))
+		.await?;
+	drop(state);
 
 	let events = self.services.state.replay_events(&added).await?;
 
@@ -1040,7 +1044,7 @@ async fn append_remote_join<'a>(
 	drop(added);
 
 	let join = self
-		.prepare_join_state(pdu, committed, before, &events)
+		.prepare_join_state(pdu, committed, before, &events, &history)
 		.await?;
 
 	debug!(state_hash = ?before, "Appending the join over the response's state...");
@@ -1068,6 +1072,7 @@ async fn prepare_join_state<'a>(
 	committed: Option<ShortStateHash>,
 	before: ShortStateHash,
 	events: &'a Events,
+	history: &'a RejoinHistory,
 ) -> Result<JoinState<'a>> {
 	let state = &self.services.state;
 
@@ -1080,7 +1085,14 @@ async fn prepare_join_state<'a>(
 	let joins = state.replay_joins(&replay, events, joiner).await;
 	let local = state.prepare_local_state_on(pdu, before).await?;
 
-	Ok(JoinState { committed, before, local, replay, joins })
+	Ok(JoinState {
+		history,
+		committed,
+		before,
+		local,
+		replay,
+		joins,
+	})
 }
 
 #[implement(Service)]
