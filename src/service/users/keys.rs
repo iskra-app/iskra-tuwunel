@@ -148,7 +148,8 @@ pub async fn add_one_time_keys(
 	keys: &BTreeMap<OwnedOneTimeKeyId, Raw<OneTimeKey>>,
 	limit: usize,
 ) -> Result {
-	let window_len = keys.len().min(limit);
+	let capacity = self.services.config.encryption.one_time_key_limit;
+	let window_len = keys.len().min(limit).min(capacity);
 	let Some(window_end) = window_len
 		.checked_sub(1)
 		.and_then(|last| keys.keys().nth(last))
@@ -159,18 +160,20 @@ pub async fn add_one_time_keys(
 	let otk = self.writable_key_pool()?;
 	let _lock = self.lock_one_time_keys(user_id, device_id).await;
 	let prefix = (user_id, device_id, Interfix);
+	let mut existing = 0_usize;
 	let mut held = BTreeSet::new();
 	{
 		let stored = otk.keys_prefix::<OtkRowKey<'_>, _>(&prefix);
 		pin_mut!(stored);
 		while let Some((.., id)) = stored.try_next().await? {
+			existing = existing.saturating_add(1);
 			// Keep the request's ID. The cursor's copy expires on the next poll.
 			if id <= &**window_end
 				&& let Some((key, _)) = keys.get_key_value(id)
 			{
 				held.insert(key);
 				if held.len() == window_len {
-					break;
+					return Ok(());
 				}
 			}
 		}
@@ -184,7 +187,7 @@ pub async fn add_one_time_keys(
 
 	let uploaded = keys
 		.iter()
-		.take(limit)
+		.take(window_len)
 		.filter(|(id, _)| !held.contains(id));
 
 	for (id, key) in uploaded {
@@ -203,6 +206,14 @@ pub async fn add_one_time_keys(
 	}
 
 	if let Some(count) = last_count {
+		// At most a full device's worth of new keys can be staged, so every
+		// eviction is an older row. Commit all three changes together.
+		let excess = existing
+			.saturating_add(txn.len())
+			.saturating_sub(capacity);
+		if excess != 0 {
+			stage_evictions(&mut txn, otk, user_id, device_id, excess).await?;
+		}
 		txn.raw_put(&self.db.userid_lastonetimekeyupdate, user_id, count);
 	}
 
@@ -579,44 +590,74 @@ async fn take_one_time_key_locked(
 	Ok(Some((id.into(), serde_json::from_slice(val)?)))
 }
 
+/// Sync leaves out an unknown count. A damaged pool must not look empty,
+/// since that asks the client to replenish keys it may still have.
 #[implement(super::Service)]
 pub async fn count_one_time_keys(
 	&self,
 	user_id: &UserId,
 	device_id: &DeviceId,
 ) -> BTreeMap<OneTimeKeyAlgorithm, UInt> {
+	self.try_count_one_time_keys(user_id, device_id)
+		.await
+		.unwrap_or_default()
+}
+
+/// Report the committed pool. A restored pool or a reduced configuration
+/// limit can leave excess keys even without a new upload.
+#[implement(super::Service)]
+pub async fn try_count_one_time_keys(
+	&self,
+	user_id: &UserId,
+	device_id: &DeviceId,
+) -> Result<BTreeMap<OneTimeKeyAlgorithm, UInt>> {
 	let Some(otk) = self.db.onetimekeyid4225_otk.as_ref() else {
-		// Without the MSC4225 column this node cannot observe the authoritative
-		// pool, so preserve "unknown" instead of falsely reporting zero keys.
-		return BTreeMap::new();
+		return Err!(Database("one-time-key column unavailable"));
 	};
 
-	let prefix = (user_id, device_id, Interfix);
-	let algorithm_counts: BTreeMap<OneTimeKeyAlgorithm, UInt> = otk
-		.keys_prefix(&prefix)
-		.ignore_err()
-		.ready_fold(BTreeMap::new(), |mut acc, (.., id): OtkRowKey<'_>| {
-			let count: &mut UInt = acc.entry(id.algorithm()).or_default();
-			*count = count.saturating_add(1_u32.into());
-			acc
-		})
-		.await;
-
-	let total = algorithm_counts
-		.values()
-		.copied()
-		.map(TryInto::try_into)
-		.filter_map(Result::ok)
-		.fold(0_usize, usize::saturating_add);
-
-	let limit = self.services.config.encryption.one_time_key_limit;
-
-	if let Some(excess) = total.checked_sub(limit).filter(|&n| n > 0) {
-		self.prune_one_time_keys(user_id, device_id, excess)
-			.await;
+	let capacity = self.services.config.encryption.one_time_key_limit;
+	let (total, counts) = pool_counts(otk, user_id, device_id).await?;
+	if total <= capacity || self.services.db.is_read_only() {
+		return Ok(counts);
 	}
 
-	complete_one_time_key_counts(algorithm_counts)
+	// A claim may have drained the excess before we acquired the lock.
+	let _lock = self.lock_one_time_keys(user_id, device_id).await;
+	let (total, counts) = pool_counts(otk, user_id, device_id).await?;
+	let excess = total.saturating_sub(capacity);
+	if excess == 0 {
+		return Ok(counts);
+	}
+
+	let mark = self.services.globals.next_count();
+	let mut txn = self.services.db.txn();
+	stage_evictions(&mut txn, otk, user_id, device_id, excess).await?;
+	txn.raw_put(&self.db.userid_lastonetimekeyupdate, user_id, *mark);
+	txn.execute();
+	drop(mark);
+
+	let (_, counts) = pool_counts(otk, user_id, device_id).await?;
+	Ok(counts)
+}
+
+async fn pool_counts(
+	otk: &Arc<Map>,
+	user_id: &UserId,
+	device_id: &DeviceId,
+) -> Result<(usize, BTreeMap<OneTimeKeyAlgorithm, UInt>)> {
+	let prefix = (user_id, device_id, Interfix);
+	let keys = otk.keys_prefix::<OtkRowKey<'_>, _>(&prefix);
+	let mut counts = BTreeMap::new();
+	let mut total = 0_usize;
+
+	pin_mut!(keys);
+	while let Some((.., id)) = keys.try_next().await? {
+		let count: &mut UInt = counts.entry(id.algorithm()).or_default();
+		*count = count.saturating_add(1_u32.into());
+		total = total.saturating_add(1);
+	}
+
+	Ok((total, complete_one_time_key_counts(counts)))
 }
 
 /// Keep zero-count algorithms visible to clients after an OTK pool is drained.
@@ -634,23 +675,26 @@ fn complete_one_time_key_counts(
 	counts
 }
 
-/// MSC4225: drop the `excess` oldest rows for this `(user, device)`. Forward
-/// iteration over the prefix runs in count_be ascending order, so
-/// `take(excess)` yields the earliest-uploaded rows.
-#[implement(super::Service)]
-pub async fn prune_one_time_keys(&self, user_id: &UserId, device_id: &DeviceId, excess: usize) {
-	let Some(otk) = self.db.onetimekeyid4225_otk.as_ref() else {
-		return;
-	};
-
+/// The count in each row sorts the oldest uploads first (MSC4225).
+async fn stage_evictions(
+	txn: &mut Txn,
+	otk: &Arc<Map>,
+	user_id: &UserId,
+	device_id: &DeviceId,
+	excess: usize,
+) -> Result {
 	let prefix = (user_id, device_id, Interfix);
-	otk.keys_prefix(&prefix)
-		.ignore_err()
-		.take(excess)
-		.ready_for_each(|row: OtkRowKey<'_>| {
-			otk.del(row);
-		})
-		.await;
+	let oldest = otk.keys_prefix::<OtkRowKey<'_>, _>(&prefix);
+
+	pin_mut!(oldest);
+	for _ in 0..excess {
+		let row = oldest
+			.try_next()
+			.await?
+			.ok_or_else(|| err!(Database("one-time-key pool changed while trimming")))?;
+		txn.del(otk, row);
+	}
+	Ok(())
 }
 
 /// Drops every one-time key still outstanding for this `(user, device)`.

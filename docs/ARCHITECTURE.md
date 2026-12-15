@@ -83,6 +83,12 @@ The first new subscription advances the existing per-user stream once using a cu
 
 On a remote join only, [the sending service](../src/service/sending/data.rs) waits up to 250 ms for the server that accepted the join. It observes the selection cursor and active transaction rows. The cursor alone advances before delivery. This gives the peer time to observe the device change with the membership change. A late or overlapping sync can still report the same user twice. The bounded wait holds no room or device lock. Delivery to other servers and all retries remain asynchronous.
 
+### Device key storage and selection
+
+The [client](../src/api/client/keys/claim_keys.rs) and [federation](../src/api/federation/user.rs) handlers share one [local selection operation](../src/service/users/keys.rs). A lock on the user and device covers the search for an unclaimed key of the requested algorithm and the decision to use a fallback. Only a complete miss permits that second read. The separate device lock covers identity changes. [Removal](../src/service/users/device.rs) acquires the device lock before the key pool lock and clears metadata before releasing either.
+
+The one-time key index sorts rows by device and then by upload count. An upload stages new keys, any evictions needed for the [configured device limit](../src/core/config/encryption.rs), and a change mark in one database batch. A claim likewise commits a removal or a first use with its mark. The oldest outstanding count permit keeps the sync frontier behind the uncommitted writes. Device identity, one-time keys and fallback keys in a single HTTP upload still use separate operations. See [capacity tests](TESTING.md#key-counts-at-capacity) and [recovery limits](SECURITY.md#incomplete-one-time-key-storage).
+
 ## Operational boundaries
 
 - Native credentials, UIA, external identity providers, the native OAuth issuer and MAS provisioning have different token and session owners. Configuration determines which flows discovery advertises. [Authentication guide](authentication.md) · [Feature discovery](../src/api/client/versions.rs)

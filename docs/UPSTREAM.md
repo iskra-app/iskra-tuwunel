@@ -98,7 +98,7 @@ The fork replaces raw key fields and decoder text in [device uploads](../src/api
 
 ### Incomplete key storage
 
-The fork uses [fallible iteration](../src/service/users/keys.rs) during duplicate detection and claims. The [claim helper](../src/api/client/keys/claim_keys.rs) distinguishes a depleted pool from a failed read. Both sync mark dispatch and one-time key mutation require a writable store. The index representation is unchanged. Upstream candidates should include [both test configurations](TESTING.md#claims-with-incomplete-storage).
+The fork uses [fallible iteration](../src/service/users/keys.rs) during duplicate detection and claims. The [claim helper](../src/api/client/keys/claim_keys.rs) delegates the distinction between an empty pool and a failed read to the service. Both sync mark dispatch and one-time key mutation require a writable store. The index representation is unchanged. Upstream candidates should include [both test configurations](TESTING.md#claims-with-incomplete-storage).
 
 ### Device removal and the new pool lock
 
@@ -107,3 +107,7 @@ The upstream per-device pool lock also protects [device cleanup](../src/service/
 ### One-time and fallback key selection
 
 The [combined service operation](../src/service/users/keys.rs) shares one lock between both halves of a local claim. The single-pool methods remain available. Keep the [ordered refill case](TESTING.md#claim-during-a-refill) when updating the HTTP or federation claim paths.
+
+### Capacity and observable counts
+
+Iskra retains Tuwunel's [per-device limit](../src/core/config/encryption.rs) across algorithms, including the existing ID-ordered input window and the policy of evicting older rows. [MSC4225](https://github.com/matrix-org/matrix-spec-proposals/pull/4225) specifies claim order across uploads. The capacity policy is local. [Synapse](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/handlers/e2e_keys.py#L1006-L1027) can reject an upload over its per-algorithm threshold. Our [test](TESTING.md#key-counts-at-capacity) requires an accurate count for the actual retained keys. In a future merge, keep removals in the same batch as insertions and the sync mark.

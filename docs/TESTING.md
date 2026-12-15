@@ -770,3 +770,22 @@ The [fixture](../src/service/users/tests/one_time_keys/mod.rs) holds the device 
 For the control, the two calls in the `026a02641` [claim path](https://github.com/iskra-app/iskra-tuwunel/blob/026a02641d60f68759ebdfe335de969ea3fb8537/src/api/client/keys/claim_keys.rs#L85-L105) were extracted into a service method with their original locking. Running `a_refill_cannot_split_a_claim` with that method returned the replacement fallback, which was never the only key available.
 
 With the lock held across selection, the [first service command](#claims-with-incomplete-storage) passed all 15 tests, including the same refill case. The [native HTTP command](#retrying-an-uploaded-fallback-key) with `--test device_key_removal --test federation_key_queries` added passed all four tests.
+
+### Key counts at capacity
+
+[Upload counts](https://spec.matrix.org/v1.19/client-server-api/#post_matrixclientv3keysupload) describe the device's remaining unclaimed keys per algorithm. [Sync](https://spec.matrix.org/v1.19/client-server-api/#e2e-extensions-to-sync) permits omitting zero counts. We retain an explicit zero for `signed_curve25519` on an empty readable pool to support clients which use it to start replenishing.
+
+The [native fixture](../src/main/tests/key_upload_retries.rs) sets the limit to two. Three separate uploads in reverse ID order and an identical retry must report 1, 2, 2 and 2. Verify both sync views at capacity and after claiming exactly the two newest keys in upload order. With the `38b1999d0` service the third response reported **3**. The pre-fix [service tests](../src/service/users/tests/one_time_keys/mod.rs) also observed three committed rows before any count read. An unreadable index in a previously oversized pool triggered a debug panic or a partial count with core assertions disabled.
+
+Now the commit for new keys includes excess removals and the sync mark. A pure retry of a held batch does no write. A subsequent read can still encounter an older, oversized store after a limit reduction or restore. Recount under the key lock before deleting anything, so two readers cannot prune the same excess twice. A failed scan leaves the rows and mark intact. The upload endpoint propagates the failure, and sync reports no count for an unknown pool.
+
+On macOS, the [user service run](#concurrent-uploads-and-claims) passed 66 tests. The [core assertions disabled run](#claims-with-incomplete-storage) passed 17 one-time key tests. With the [HTTP command](#retrying-an-uploaded-fallback-key), replace its final `--test` argument with each pair below. All 11 tests passed. The damaged index case also checks that a count-only upload returns a server error, both sync responses omit the unknown count, and the unused fallback remains visible.
+
+```sh
+--test key_upload_retries --test device_key_removal
+--test device_key_read_errors --test sync_v5_fallback_key_wakeups
+--test sync_v5_device_extensions --test device_list_departures
+--test appservice_txn --test federation_key_queries
+```
+
+Stable Clippy ran on the service and client tests and these eight HTTP targets with the same package profile settings, `--profile test --locked --no-default-features --no-deps` and one build job. Nightly workspace formatting passed.

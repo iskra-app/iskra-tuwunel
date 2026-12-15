@@ -48,8 +48,8 @@ pub(crate) async fn upload_keys_route(
 	Ok(upload_keys::v3::Response {
 		one_time_key_counts: services
 			.users
-			.count_one_time_keys(sender_user, sender_device)
-			.await,
+			.try_count_one_time_keys(sender_user, sender_device)
+			.await?,
 	})
 }
 

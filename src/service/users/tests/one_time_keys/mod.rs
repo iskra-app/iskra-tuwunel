@@ -742,3 +742,77 @@ async fn a_refill_cannot_split_a_claim() -> Result {
 	assert_eq!(next.as_str(), "curve25519:fresh");
 	Ok(())
 }
+
+/// A client uses the first upload response to decide when to top up its
+/// device. The keys it can claim must match that response, even at capacity.
+#[tokio::test]
+async fn an_upload_evicts_the_oldest_keys_before_it_returns() -> Result {
+	let config = Figment::new().merge(("encryption.one_time_key_limit", 2));
+	let Some(fixture) = fixture(config).await? else {
+		return Ok(());
+	};
+	let users = &fixture.services.users;
+	let owner = user_id!("@pool:localhost");
+	let device = device_id!("OWNER");
+	let algorithm = OneTimeKeyAlgorithm::from("curve25519");
+	create_devices(users, owner, &[device]).await?;
+	upload_one_time_keys(users, owner, device, &["first", "second"]).await?;
+	upload_one_time_keys(users, owner, device, &["second", "third"]).await?;
+	assert_eq!(rows(pool(users)).await?.len(), 2, "committed pool size");
+	let mark = users.last_one_time_keys_update(owner).await;
+	let counts = users.count_one_time_keys(owner, device).await;
+	assert_eq!(counts.get(&algorithm), Some(&UInt::from(2_u32)));
+	assert_eq!(users.last_one_time_keys_update(owner).await, mark);
+	for expected in ["curve25519:second", "curve25519:third"] {
+		let (key, _) = users
+			.take_one_time_key(owner, device, &algorithm)
+			.await?;
+		assert_eq!(key.as_str(), expected);
+	}
+	assert!(rows(pool(users)).await?.is_empty());
+	Ok(())
+}
+
+/// Old stores may be oversized after the operator lowers the configured
+/// limit. An incomplete scan is not sufficient evidence for deleting keys.
+#[tokio::test]
+async fn a_lower_limit_trims_only_an_intact_pool() -> Result {
+	let config = Figment::new().merge(("encryption.one_time_key_limit", 2));
+	let Some(fixture) = fixture(config).await? else {
+		return Ok(());
+	};
+	let users = &fixture.services.users;
+	let owner = user_id!("@pool:localhost");
+	let device = device_id!("OWNER");
+	let algorithm = OneTimeKeyAlgorithm::from("curve25519");
+	create_devices(users, owner, &[device]).await?;
+	let otk = pool(users);
+	for (i, id) in [(1_u64, "curve25519:old"), (2, "curve25519:b"), (3, "curve25519:a")] {
+		otk.put((owner, device, i, id), Json("one-time key"));
+	}
+	let invalid = (owner, device, 0_u64, "invalid");
+	otk.put_raw(invalid, br#""unreadable ID""#);
+	let original = rows(otk).await?;
+	let mark = users.last_one_time_keys_update(owner).await;
+
+	assert!(
+		users
+			.count_one_time_keys(owner, device)
+			.await
+			.is_empty(),
+		"unknown count"
+	);
+	assert_eq!(rows(otk).await?, original);
+	assert_eq!(users.last_one_time_keys_update(owner).await, mark);
+	otk.del(invalid);
+	let counts = users.count_one_time_keys(owner, device).await;
+	assert_eq!(counts.get(&algorithm), Some(&UInt::from(2_u32)));
+	assert!(users.last_one_time_keys_update(owner).await > mark);
+	for expected in ["curve25519:b", "curve25519:a"] {
+		let (key, _) = users
+			.take_one_time_key(owner, device, &algorithm)
+			.await?;
+		assert_eq!(key.as_str(), expected);
+	}
+	Ok(())
+}

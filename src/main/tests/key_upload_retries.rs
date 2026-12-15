@@ -170,6 +170,23 @@ async fn damaged_pool(services: &Services, base: &str) -> Result {
 	let invalid = (&*user, <&DeviceId>::from(device), 0_u64, "invalid");
 	pool.put_raw(invalid, br#""unreadable ID""#);
 
+	let status = owner
+		.post_url(&owner.url("keys/upload"), &json!({}))
+		.await?
+		.status();
+	assert!(status.is_server_error(), "unreadable pool status {status}");
+	let classic = owner.get("sync?timeout=0").await?;
+	let body = json!({"extensions": {"e2ee": {"enabled": true}}});
+	let sliding = owner.sliding_sync(None, 0, &body).await?;
+	for keys in [&classic, &sliding["extensions"]["e2ee"]] {
+		assert!(
+			keys["device_one_time_keys_count"]
+				.get(ALGORITHM)
+				.is_none()
+		);
+		assert_eq!(keys["device_unused_fallback_key_types"], json!([ALGORITHM]));
+	}
+
 	let batch = json!({"one_time_keys": {
 		user_id: {device: ALGORITHM},
 		other_id: {peer_device: ALGORITHM},
@@ -192,5 +209,41 @@ async fn damaged_pool(services: &Services, base: &str) -> Result {
 	assert_eq!(retry["one_time_keys"][user_id][device], fallback);
 	assert!(retry["one_time_keys"].get(other_id).is_none());
 	assert_keys(&owner, 0, false, "depleted pool").await?;
+	Ok(())
+}
+
+#[test]
+fn the_upload_response_counts_only_claimable_keys() -> Result {
+	boot(
+		"key-upload-limit",
+		[OPTIONS[0], OPTIONS[1], "encryption.one_time_key_limit=2"],
+		bounded_pool,
+	)
+}
+
+async fn bounded_pool(services: &Services, base: &str) -> Result {
+	let user = register(services, "boundedpool", OWNER).await?;
+	register(services, "poolreader", PEER).await?;
+	let owner = Client { services, base, token: OWNER };
+	let peer = Client { services, base, token: PEER };
+	let identity = owner.get("account/whoami").await?;
+	let device = field(&identity, "device_id")?;
+	let user_id = user.as_str();
+	let request = json!({"one_time_keys": {user_id: {device: ALGORITHM}}});
+	let sample = |id: &str, key: &str| json!({id: {"key": key, "signatures": {}}});
+	let first = sample("signed_curve25519:z", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+	let second = sample("signed_curve25519:b", "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE");
+	let last = sample("signed_curve25519:a", "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI");
+	for (uploaded, count) in [(&first, 1), (&second, 2), (&last, 2), (&last, 2)] {
+		let body = json!({"one_time_keys": uploaded});
+		let res = owner.post("keys/upload", &body).await?;
+		assert_eq!(res["one_time_key_counts"][ALGORITHM], count, "capacity");
+	}
+	assert_keys(&owner, 2, false, "full device").await?;
+	for expected in [second, last] {
+		let result = peer.post("keys/claim", &request).await?;
+		assert_eq!(result["one_time_keys"][user_id][device], expected);
+	}
+	assert_keys(&owner, 0, false, "claimed retained keys").await?;
 	Ok(())
 }
