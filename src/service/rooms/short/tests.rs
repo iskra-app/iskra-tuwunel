@@ -11,6 +11,7 @@ use std::{
 	iter::once,
 };
 
+use futures::StreamExt;
 use ruma::{EventId, event_id, events::StateEventType, room_id};
 use tuwunel_core::{
 	Err, Result,
@@ -23,10 +24,84 @@ use tuwunel_matrix::StateKey;
 use super::{ShortId, stored_shorteventid};
 use crate::{
 	Services,
-	test_utils::{fixture, released_after},
+	test_utils::{fixture, phased_fixture, released_after},
 };
 
 const UNREADABLE: &[u8] = b"bad";
+
+/// Read-only services may reuse existing numbers but cannot allocate
+/// missing ones. Even dispatching a number would require writing the counter.
+#[tokio::test]
+async fn read_only_misses_do_not_dispatch_identifiers() -> Result {
+	let config = |phase| {
+		Figment::new()
+			.merge(("rocksdb.read_only", phase == 1))
+			.merge(("database_migrations", false))
+	};
+	let Some((phase, fixture)) = phased_fixture(2, config).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let short = &services.short;
+	let room = room_id!("!existing:localhost");
+	let event = event_id!("$existing");
+	let missing = event_id!("$absent");
+	let kind = StateEventType::RoomName;
+	if phase == 0 {
+		short.get_or_create_shortroomid(room).await?;
+		short.get_or_create_shorteventid(event).await?;
+		short
+			.get_or_create_shortstatekey(&kind, "")
+			.await?;
+		return services.db.engine.sync();
+	}
+
+	assert!(services.db.is_read_only());
+	let counter = services.globals.pending_count();
+	let valid = short.get_shorteventid(event).await?;
+	assert_eq!(short.get_or_create_shortroomid(room).await?, short.get_shortroomid(room).await?);
+	assert_eq!(short.get_or_create_shorteventid(event).await?, valid);
+	assert_eq!(
+		short
+			.get_or_create_shortstatekey(&kind, "")
+			.await?,
+		short.get_shortstatekey(&kind, "").await?
+	);
+
+	assert!(
+		short
+			.get_or_create_shorteventid(missing)
+			.await
+			.is_err()
+	);
+	assert!(
+		short
+			.get_or_create_shortroomid(room_id!("!absent:localhost"))
+			.await
+			.is_err()
+	);
+	assert!(
+		short
+			.get_or_create_shortstatekey(&kind, "absent")
+			.await
+			.is_err()
+	);
+	let digest = calculate_hash(once("absent"));
+	assert!(
+		short
+			.get_or_create_shortstatehash(&digest, |_, _| Ok(()))
+			.await
+			.is_err()
+	);
+	let batch = short
+		.multi_get_or_create_shorteventid([missing, event].into_iter())
+		.collect::<Vec<_>>()
+		.await;
+	assert!(matches!(&batch[..], [Err(_), Ok(id)] if *id == valid));
+	assert_eq!(services.globals.pending_count(), counter);
+	Ok(())
+}
 
 #[tokio::test]
 async fn an_unreadable_digest_mapping_returns_its_error() -> Result {
@@ -128,6 +203,101 @@ async fn an_event_mapping_unreadable_under_the_lock_refuses_a_second_id() -> Res
 	let created = released_after(lock, written_meanwhile, creating).await;
 
 	assert_event_refused(services, event_id, count, created).await
+}
+
+/// A batch can report an unreadable ID without losing its neighbors.
+#[tokio::test]
+async fn malformed_batched_event_preserves_neighbors() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let other = event_id!("$other:localhost");
+	let event = event_id!("$malformed:localhost");
+	let valid = services
+		.short
+		.get_or_create_shorteventid(other)
+		.await?;
+	let saved = services
+		.short
+		.get_or_create_shorteventid(event)
+		.await?;
+	let mappings = &services.db["eventid_shorteventid"];
+	let count = services.globals.current_count();
+	for bytes in [UNREADABLE, b"12345678\xff", b"123456789"] {
+		mappings.insert(event, bytes);
+		let batch = services
+			.short
+			.multi_get_or_create_shorteventid([other, event, other].into_iter())
+			.collect::<Vec<_>>()
+			.await;
+
+		assert!(matches!(&batch[..], [Ok(a), Err(_), Ok(b)] if *a == valid && *b == valid));
+		assert_eq!(mappings.get(event).await?.as_ref(), bytes);
+		assert_eq!(services.globals.current_count(), count);
+	}
+
+	mappings.insert(event, saved.to_be_bytes());
+	let recovered = services
+		.short
+		.multi_get_or_create_shorteventid(once(event))
+		.collect::<Vec<_>>()
+		.await;
+
+	assert!(matches!(&recovered[..], [Ok(id)] if *id == saved));
+	assert_eq!(services.globals.current_count(), count);
+	Ok(())
+}
+
+/// Forward mappings each store one big-endian number. Even a record
+/// separator after it is extra data in this format.
+#[tokio::test]
+async fn malformed_scalar_ids_do_not_use_a_valid_prefix() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let short = &services.short;
+	let event = event_id!("$oversize:localhost");
+	let room = room_id!("!oversize:localhost");
+	let kind = StateEventType::RoomName;
+	let digest = calculate_hash(once("oversize"));
+	let count = services.globals.current_count();
+	for bytes in [b"12345678\xff", b"123456789"] {
+		services.db["eventid_shorteventid"].insert(event, bytes);
+		services.db["roomid_shortroomid"].insert(room, bytes);
+		services.db["statekey_shortstatekey"].put_raw((&kind, ""), bytes);
+		services.db["statehash_shortstatehash"].insert(&digest, bytes);
+
+		assert!(
+			short
+				.get_or_create_shorteventid(event)
+				.await
+				.is_err()
+		);
+		assert!(
+			short
+				.get_or_create_shortroomid(room)
+				.await
+				.is_err()
+		);
+		assert!(
+			short
+				.get_or_create_shortstatekey(&kind, "")
+				.await
+				.is_err()
+		);
+		assert!(
+			short
+				.get_or_create_shortstatehash(&digest, |_, _| Ok(()))
+				.await
+				.is_err()
+		);
+		assert_eq!(services.globals.current_count(), count);
+	}
+	Ok(())
 }
 
 /// A batched read finds no mapping only when the mapping is missing.

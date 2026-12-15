@@ -61,3 +61,7 @@ The fork's [rejection handler](../src/service/rooms/event_handler/rejected_prev.
 ### Counter startup errors
 
 The fork propagates a [database initialization error](../src/service/globals/data.rs) through the existing service builder. At [the integrated revision](https://github.com/matrix-construct/tuwunel/blob/14499a865fe8d71a0b245590a7dbfcf42f4d94ed/src/service/globals/data.rs#L43-L54) failure here panicked. Both versions refuse startup. The [local check](TESTING.md#starting-with-a-stored-counter) requires a normal error and retains the original row.
+
+### Compact ID values
+
+The upstream [scalar decoder](https://github.com/matrix-construct/tuwunel/blob/14499a865fe8d71a0b245590a7dbfcf42f4d94ed/src/database/de.rs#L37-L48) supports composite records, with an optional trailing separator. The [ID writer](../src/database/ser.rs) emits a single eight-byte big-endian number. The fork uses the existing fallible [fixed-width decoder](../src/core/utils/bytes.rs) for all four forward mappings and for batched event IDs. The [allocator](../src/service/rooms/short/mod.rs) checks writability after a locked miss, before dispatch. There is no new query on the hit path. [Tests](TESTING.md#exact-width-reads-and-read-only-stores) cover malformed values and read-only stores.

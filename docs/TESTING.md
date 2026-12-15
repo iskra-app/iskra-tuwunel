@@ -603,3 +603,9 @@ At `3f4a13fa4` the [global service](../src/service/globals/mod.rs) stopped on a 
 Use the [service test command](#persistent-identifiers) with `globals::` or run only `invalid_counter_stops_service_initialization`.
 
 The test passed with the returned startup error on macOS, including the read-back of the first new number after recovery. The [counter read test](../src/service/globals/data.rs) also passed. It distinguishes a missing row from an I/O failure of kind `NotFound`.
+
+### Exact-width reads and read-only stores
+
+Use the [service command](#persistent-identifiers) with `rooms::short::`. Three [new tests](../src/service/rooms/short/tests.rs) failed against `3f4a13fa4`. A three-byte ID in a batch panicked. The scalar event lookup accepted a nine-byte row ending in the record separator. Asking for an absent ID in a read-only store tried to write the global counter and panicked.
+
+All three tests passed on macOS with the same fixture inputs after the fix. The batch returns the two valid neighbors and an error in the middle, preserves the bytes and the counter, then reads the restored ID. Single lookups reject both kinds of extra bytes for events, rooms, state keys and state hashes. The read-only test uses separate processes for preparing the database and reopening it. It checks existing numbers, absent numbers, a mixed batch and the unchanged dispatched and retired counts. It exercises RocksDB read-only mode. The secondary-follower setting uses the [same predicate](../src/database/engine.rs) and has no separate run here.

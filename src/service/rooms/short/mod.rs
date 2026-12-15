@@ -19,7 +19,7 @@ use tuwunel_core::{
 		IterStream, MutexMap,
 		hash::sha256::Digest,
 		stream::{ReadyExt, WidebandExt},
-		u64_from_u8,
+		u64_from_bytes,
 	},
 };
 use tuwunel_database::{Deserialized, Get, Handle, Map, Qry, Txn};
@@ -86,6 +86,21 @@ impl crate::Service for Service {
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
 }
 
+/// Dispatch persists the counter immediately. Check writability after
+/// the locked lookup so existing mappings still work on a replica.
+#[implement(Service)]
+fn allocate_id(&self) -> Result<crate::globals::Permit> {
+	let globals = &self.services.globals;
+	if globals.is_read_only() {
+		return Err!(Database("Cannot allocate a short ID in a read-only database"));
+	}
+
+	Ok(globals.next_count())
+}
+
+/// Forward values contain exactly one big-endian number, with no trailing fields.
+fn decode_id(row: Handle<'_>) -> Result<ShortId> { u64_from_bytes(&row) }
+
 /// Resolves an event ID to its compact identifier, allocating only when its mapping is missing.
 ///
 /// New allocations publish the forward and reverse mappings in one transaction. Concurrent callers
@@ -93,8 +108,7 @@ impl crate::Service for Service {
 ///
 /// # Errors
 ///
-/// Returns an error when a lookup fails other than by a missing mapping, so an unreadable row
-/// never mints a second identifier for its event.
+/// Returns an error if the mapping is unreadable or would need creating in a read-only store.
 ///
 /// # Panics
 ///
@@ -120,13 +134,11 @@ pub async fn get_or_create_shorteventid(&self, event_id: &EventId) -> Result<Sho
 ///
 /// # Errors
 ///
-/// Yields an error for an event whose lookup fails other than by a missing mapping, so a failed
-/// read never mints a second identifier for its event.
+/// Yields an error for each unreadable mapping or missing ID in a read-only store.
 ///
 /// # Panics
 ///
-/// Panics when an existing mapping is malformed, identifier dispatch fails, or a paired mapping
-/// transaction fails.
+/// Panics when identifier dispatch or the paired mapping transaction fails.
 #[implement(Service)]
 pub fn multi_get_or_create_shorteventid<'a, I>(
 	&'a self,
@@ -148,8 +160,7 @@ where
 
 /// Decodes a batched mapping read, where only a missing mapping reads as `None`.
 fn stored_shorteventid(read: Result<Handle<'_>>) -> Result<Option<ShortEventId>> {
-	read.present()
-		.map(|row| row.as_deref().map(u64_from_u8))
+	read.and_then(decode_id).present()
 }
 
 #[implement(Service)]
@@ -164,7 +175,7 @@ async fn create_shorteventid(&self, event_id: &EventId) -> Result<ShortEventId> 
 		return Ok(shorteventid);
 	}
 
-	let short = self.services.globals.next_count();
+	let short = self.allocate_id()?;
 	let mut txn = self.services.db.txn();
 
 	txn.insert_raw(&self.db.shorteventid_eventid, (*short).to_be_bytes(), event_id);
@@ -183,7 +194,7 @@ pub async fn get_shorteventid(&self, event_id: &EventId) -> Result<ShortEventId>
 		.eventid_shorteventid
 		.get(event_id)
 		.await
-		.deserialized()
+		.and_then(decode_id)
 }
 
 /// Resolves a state event type and key, allocating an identifier only when its mapping is missing.
@@ -193,8 +204,7 @@ pub async fn get_shorteventid(&self, event_id: &EventId) -> Result<ShortEventId>
 ///
 /// # Errors
 ///
-/// Returns an error when a lookup fails other than by a missing mapping, so an unreadable row
-/// never mints a second identifier for its pair.
+/// Returns an error if the mapping is unreadable or would need creating in a read-only store.
 ///
 /// # Panics
 ///
@@ -235,7 +245,7 @@ async fn create_shortstatekey(
 	}
 
 	let key = (event_type, state_key);
-	let shortstatekey = self.services.globals.next_count();
+	let shortstatekey = self.allocate_id()?;
 	let mut txn = self.services.db.txn();
 
 	txn.put(&self.db.shortstatekey_statekey, *shortstatekey, key);
@@ -260,7 +270,7 @@ pub async fn get_shortstatekey(
 		.statekey_shortstatekey
 		.qry(&key)
 		.await
-		.deserialized()
+		.and_then(decode_id)
 }
 
 /// Resolves a compact event identifier through the reverse mapping.
@@ -348,9 +358,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns an error when a lookup fails other than by a missing mapping, so an unreadable row
-/// never mints a second identifier for its digest, or when `write_statediff` rejects the new state
-/// diff. Neither row is committed.
+/// Returns an error if the mapping is unreadable, would need creating in a read-only store,
+/// or `write_statediff` rejects the new state diff. Neither row is committed.
 ///
 /// # Panics
 ///
@@ -399,7 +408,7 @@ where
 		return Ok((shortstatehash, true));
 	}
 
-	let shortstatehash = self.services.globals.next_count();
+	let shortstatehash = self.allocate_id()?;
 	let mut txn = self.services.db.txn();
 
 	txn.insert_raw(
@@ -422,7 +431,7 @@ pub async fn get_shortstatehash(&self, state_hash: &Digest) -> Result<ShortState
 		.statehash_shortstatehash
 		.get(state_hash)
 		.await
-		.deserialized()
+		.and_then(decode_id)
 }
 
 /// Resolves a room ID to its existing compact identifier.
@@ -434,7 +443,7 @@ pub async fn get_shortroomid(&self, room_id: &RoomId) -> Result<ShortRoomId> {
 		.roomid_shortroomid
 		.get(room_id)
 		.await
-		.deserialized()
+		.and_then(decode_id)
 }
 
 /// Resolves a compact room identifier by scanning the forward mapping.
@@ -473,8 +482,7 @@ pub fn iter_shortroomids(&self) -> impl Stream<Item = (&RoomId, ShortRoomId)> + 
 ///
 /// # Errors
 ///
-/// Returns an error when a lookup fails other than by a missing mapping, so an unreadable row
-/// never mints a second identifier for its room.
+/// Returns an error if the mapping is unreadable or would need creating in a read-only store.
 ///
 /// # Panics
 ///
@@ -506,7 +514,7 @@ async fn create_shortroomid(&self, room_id: &RoomId) -> Result<ShortRoomId> {
 		return Ok(shortroomid);
 	}
 
-	let short = self.services.globals.next_count();
+	let short = self.allocate_id()?;
 
 	debug_assert!(size_of_val(&*short) == BUFSIZE, "buffer requirement changed");
 
