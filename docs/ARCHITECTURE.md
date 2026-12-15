@@ -19,6 +19,12 @@ A local send enters the client API and builds an event against the room state. A
 
 Classic sync builds joined, invited and left room responses relative to a position. Simplified Sliding Sync adds list selection, required state, room subscriptions and extensions. The sync service watches changes that should wake long polls. A change to a room projection should be checked on the first response, on a later response and after a client resumes with an old position. [Classic sync](../src/api/client/sync/v3) · [Sliding Sync](../src/api/client/sync/v5) · [Watchers](../src/service/sync/watch.rs)
 
+### Filtered archived timelines
+
+The [classic sync archive](../src/api/client/sync/v3/left.rs) bounds the room scan at the user's departure. For a positive limit the room filter and ignored-sender rules run on that bounded window before selecting the first event. Legacy `state` uses that event's preceding snapshot. The previous behavior could choose a hidden creation event, find no preceding state and substitute the later departure snapshot. `state_after` continues to use the end of the user's membership.
+
+An empty filtered page retains the scan's resume position or its oldest examined event. With a zero limit the server still reads one event so the caller can receive their own departure in state. These choices preserve the scan budget and the existing handling of imported departure positions. See [the HTTP fixture](TESTING.md#state-at-the-start-of-an-archived-timeline).
+
 ### Rejected federation predecessors
 
 The [incoming handler](../src/service/rooms/event_handler/handle_outlier_pdu.rs) distinguishes an authorization denial from an unavailable dependency. For a signed event with a matching content hash, the number of named auth events can itself prove denial. More entries than the room version's [allowed state keys](../src/matrix/room/state/resolution/event_auth/auth_types.rs) imply a duplicate or an unexpected key. A previously established rejection of a named auth event also requires denial. A missing entry alone leaves the check unresolved.

@@ -94,13 +94,6 @@ struct ServedState {
 	after: Option<ShortStateHash>,
 }
 
-struct TimelineParams<'a> {
-	sender_user: &'a UserId,
-	filter: &'a FilterDefinition,
-	limit: usize,
-	encrypted: bool,
-}
-
 pub(super) fn collect_rooms<'a>(
 	services: &'a Services,
 	sender_user: &'a UserId,
@@ -314,13 +307,11 @@ async fn load_left_room(
 		room_id,
 		since: PduCount::Normal(since),
 		next_batch: Some(PduCount::Normal(horizon)),
-		limit: timeline_limit.max(1),
+		limit: timeline_limit,
 	};
 
 	let TimelineWindow { pdus: timeline_pdus, limited, resume, .. } =
-		load_timeline(services, query)
-			.await
-			.unwrap_or_default();
+		archive_window(services, query, filter).await;
 
 	let first = timeline_pdus.first().map(at!(0));
 	let snapshots = window_snapshots(services, room_id, since, horizon, first);
@@ -449,14 +440,10 @@ async fn load_left_room(
 		.as_ref()
 		.map(ToString::to_string);
 
-	let timeline_events = timeline_events(services, timeline_pdus, TimelineParams {
-		sender_user,
-		filter,
-		limit: timeline_limit,
-		encrypted,
-	})
-	.map(|pdu| trim_event_fields(pdu.into_format(), event_fields))
-	.collect();
+	let timeline_events =
+		timeline_events(services, timeline_pdus, sender_user, timeline_limit, encrypted)
+			.map(|pdu| trim_event_fields(pdu.into_format(), event_fields))
+			.collect();
 
 	let account_data_events = services
 		.account_data
@@ -479,6 +466,42 @@ async fn load_left_room(
 			events: timeline_events,
 		},
 	}))
+}
+
+/// Choose the state boundary from the events actually delivered. In
+/// particular a filtered-out create event has no prior snapshot, and would
+/// otherwise cause legacy state to fall back to the end of the archive.
+async fn archive_window(
+	services: &Services,
+	query: TimelineQuery<'_>,
+	filter: &FilterDefinition,
+) -> TimelineWindow {
+	let mut window =
+		load_timeline(services, TimelineQuery { limit: query.limit.max(1), ..query })
+			.await
+			.unwrap_or_default();
+
+	// A zero limit still reads the departure to transfer it to state.
+	if query.limit == 0 || window.pdus.is_empty() {
+		return window;
+	}
+
+	let oldest = window.pdus.first().map(at!(0));
+	window.pdus = window
+		.pdus
+		.into_iter()
+		.filter(|(_, pdu)| filter.room.timeline.matches(pdu))
+		.stream()
+		.wide_filter_map(|item| ignored_filter(services, item, query.sender_user))
+		.collect()
+		.await;
+
+	// An entirely filtered page still has to advance backward pagination.
+	if window.pdus.is_empty() {
+		window.resume = window.resume.or(oldest);
+	}
+
+	window
 }
 
 /// Reads the snapshots at the client's position and at the timeline's start.
@@ -777,7 +800,9 @@ fn visible_state(sender_user: &UserId, sees_room_state: bool) -> impl Fn(&PduEve
 fn timeline_events<'a, Pdus>(
 	services: &'a Services,
 	timeline_pdus: Pdus,
-	TimelineParams { sender_user, filter, limit, encrypted }: TimelineParams<'a>,
+	sender_user: &'a UserId,
+	limit: usize,
+	encrypted: bool,
 ) -> impl Stream<Item = PduEvent> + Send + 'a
 where
 	Pdus: IntoIterator<Item = (PduCount, PduEvent)>,
@@ -786,9 +811,7 @@ where
 	timeline_pdus
 		.into_iter()
 		.stream()
-		.wide_filter_map(move |item| ignored_filter(services, item, sender_user))
 		.map(at!(1))
-		.ready_filter(move |pdu| filter.room.timeline.matches(pdu))
 		.take(limit)
 		.wide_then(move |pdu| with_membership(services, pdu, sender_user, encrypted))
 		.wide_then(move |pdu| {

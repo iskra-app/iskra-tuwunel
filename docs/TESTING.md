@@ -314,3 +314,24 @@ On macOS, 54 service tests and 99 client API tests passed. All nine tests across
 On Linux ARM64 the all-features nightly testee (manifest `d8edef4f75fad5358eb274f9189fb3904f06e1d99020893caa5edb903e6d5183`) passed all 20 stock rows, including both previously failing cases and their parent. The independent single-server and two-server [key changes checks](#device-tracking-between-two-sync-tokens) passed again.
 
 The [full run](#successors-of-rejected-events) using `complement_results_dir=target/complement-devices-full` yielded **747 pass / 115 fail / 8 skip**. Top-level records were 203 pass / 27 fail. Nested records were 544 pass / 88 fail / 8 skip. Exactly the same three rows changed from fail to pass compared with `c70b4f265`. The output SHA-256 was `5c3415719fa207ae5f75489c5172c271c01694d252b595489cb578df96953ff1`. After shortening three local names in the classic handler and formatting a test, stable Clippy for the eight targets, nightly rustfmt and the HTTP departure fixture passed.
+
+### State at the start of an archived timeline
+
+At `85849a4d7`, the pinned `TestArchivedRoomsHistory/timeline_has_events/initial_sync` failed at `sync_archive_test.go:214` with unexpected state. The [native case](../src/main/tests/sync_left_foreign_count.rs) reproduced the fault. The filtered timeline already contained the expected message and topic. The legacy state also carried the new topic, which did not exist before the first returned message.
+
+[Matrix sync](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv3sync) defines separate boundaries for `state` and `state_after`. [Synapse's full sync](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/handlers/sync.py#L1750-L1798) selects the first event of the delivered batch and bounds the archived end state at departure. The [fork implementation](ARCHITECTURE.md#filtered-archived-timelines) uses its own existing event-to-snapshot associations.
+
+```sh
+git log -1 -S 'async fn archive_window(' --format=%H -- src/api/client/sync/v3/left.rs
+cargo +stable test --locked --no-default-features -p tuwunel --jobs 2 \
+  --test sync_left_foreign_count --test sync_left_foreign_state --test sync_full_state \
+  --test sync_history_visibility --test sync_state_after_corruption \
+  --test sync_v5_rescinded_invite --test device_list_departures
+CI=true docker/bake.sh complement-testee
+complement_baseline_gate=0 complement_results_dir=target/complement-archive-focused \
+  bash docker/complement.sh '^(TestArchivedRoomsHistory|TestGappedSyncLeaveSection|TestLeaveEventInviteRejection|TestLeaveEventVisibility|TestLeftRoomFixture|TestOlderLeftRoomsNotInLeaveSection|TestRoomForget|TestSyncFilter|TestSyncLeaveSection|TestCumulativeJoinLeaveJoinSync|TestFederationSlidingSyncReInviteAfterLeave)$'
+```
+
+The Linux ARM64 testee (all features, nightly, manifest `37da31d69bf7104ce317580499cfc75ec1bcd8b64df425c3c12f8ac048ae7c61`) returned 36 pass / 0 fail / 1 skip across the eleven groups. The pinned [Complement fixture](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/tests/csapi/sync_archive_test.go#L300-L305) explicitly skips empty incremental sync. On macOS all eight native tests above passed. The extended native test independently checks that a zero-limit incremental sync includes the leave event and the last pre-departure topic. For limits 0, 1 and 50 a fully filtered timeline still supplies a cursor. Following it via `/messages` exposed neither later messages nor later topics. Nightly rustfmt and stable Clippy passed.
+
+The [full run](#successors-of-rejected-events) using `complement_results_dir=target/complement-archive-full` yielded **750 pass / 112 fail / 8 skip**. Top-level records were 204 pass / 26 fail. Nested records were 546 pass / 86 fail / 8 skip. Only `TestArchivedRoomsHistory/timeline_has_events/initial_sync` and its two parents changed from fail to pass compared with `85849a4d7`. The output SHA-256 was `3c62d54e184229d634ba321a2c59c92c98f1085a7d5d1c7d4820caeff2b3f6c4`.

@@ -4,15 +4,15 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 
 ## Counts
 
-- Test groups: 229. Passing: **88.2%**
-  - ✅ `pass`: 202
-  - 🟨 `some`: 7
+- Test groups: 229. Passing: **88.6%**
+  - ✅ `pass`: 203
+  - 🟨 `some`: 6
   - 🟥 `fail`: 20
   - ⬛ `skip`: 0
 
-- Subtests: 640. Passing: **85.0%**
-  - ✅ `pass`: 544
-  - 🟥 `fail`: 88
+- Subtests: 640. Passing: **85.3%**
+  - ✅ `pass`: 546
+  - 🟥 `fail`: 86
   - ⬛ `skip`: 8
 
 ## All Top-Level Tests
@@ -22,7 +22,7 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | – | `ACLs` |
 | ✅ | – | `ACLsForEDUs` |
 | ✅ | 2/0/0 | `AddAccountData` |
-| 🟨 | 3/2/1 | `ArchivedRoomsHistory` |
+| ✅ | 5/0/1 | `ArchivedRoomsHistory` |
 | ✅ | 6/0/0 | `AsyncUpload` |
 | ✅ | – | `AvatarUrlUpdate` |
 | ✅ | – | `BannedUserCannotSendJoin` |
