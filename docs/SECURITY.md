@@ -89,3 +89,5 @@ A fallback is reusable. Handing it out changes the device's first-use state and 
 Review key selection, state changes on first use, recovery of damaged storage and the replica boundary separately before deployment.
 
 [Device removal](../src/service/users/device.rs) takes the device lock first, then the pool lock. It clears the pool, fallback and metadata before releasing the pool lock. An upload under the pool lock reads metadata directly and must never acquire the device lock. Key-list notifications run after the pool lock is released. This covers concurrent local writers, including a first-use update to a fallback key. Crash recovery across the separate database writes and reuse of the same device ID across sessions still need review.
+
+A [single claim](../src/service/users/keys.rs) holds the same per-device lock from the scan through selection and any usage update. Release between reads would allow a waiting refill to change both the reason to use a fallback and the key returned. The lock protects only local storage. Remote requests run outside it.

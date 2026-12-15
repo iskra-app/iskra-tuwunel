@@ -10,9 +10,8 @@ use futures::{
 	pin_mut,
 };
 use ruma::{
-	AnyKeyName, DeviceId, OneTimeKeyAlgorithm, OneTimeKeyId, OneTimeKeyName, OwnedDeviceId,
-	OwnedKeyId, OwnedOneTimeKeyId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId,
-	SigningKeyId, UInt, UserId,
+	AnyKeyName, DeviceId, OneTimeKeyAlgorithm, OneTimeKeyId, OwnedDeviceId, OwnedOneTimeKeyId,
+	OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, SigningKeyId, UInt, UserId,
 	encryption::{CrossSigningKey, DeviceKeys, OneTimeKey},
 	serde::{Base64, Raw, base64::Standard},
 	signatures::{
@@ -404,6 +403,30 @@ fn stage_fallback_key(
 	);
 }
 
+/// Gives the caller the oldest one-time key for this algorithm, or the
+/// fallback key if that pool is empty (MSC2732).
+#[implement(super::Service)]
+pub async fn claim_one_time_key(
+	&self,
+	user_id: &UserId,
+	device_id: &DeviceId,
+	algorithm: &OneTimeKeyAlgorithm,
+) -> Result<(OwnedOneTimeKeyId, Raw<OneTimeKey>)> {
+	let otk = self.writable_key_pool()?;
+	// Hold one lock across both reads. A refill and a fallback rotation
+	// between them could otherwise consume the new fallback first.
+	let lock = self.lock_one_time_keys(user_id, device_id).await;
+	let key = self
+		.take_one_time_key_locked(otk, user_id, device_id, algorithm, &lock)
+		.await?;
+	match key {
+		| Some(key) => Ok(key),
+		| None =>
+			self.take_fallback_key_locked(user_id, device_id, algorithm, &lock)
+				.await,
+	}
+}
+
 /// Serves a device's fallback key for one algorithm and marks it used.
 ///
 /// MSC2732: the key stays to be served again until the device replaces it. Only
@@ -416,11 +439,23 @@ pub async fn take_fallback_key(
 	user_id: &UserId,
 	device_id: &DeviceId,
 	algorithm: &OneTimeKeyAlgorithm,
-) -> Result<(OwnedKeyId<OneTimeKeyAlgorithm, OneTimeKeyName>, Raw<OneTimeKey>)> {
+) -> Result<(OwnedOneTimeKeyId, Raw<OneTimeKey>)> {
+	self.writable_key_pool()?;
+	let lock = self.lock_one_time_keys(user_id, device_id).await;
+	self.take_fallback_key_locked(user_id, device_id, algorithm, &lock)
+		.await
+}
+
+#[implement(super::Service)]
+async fn take_fallback_key_locked(
+	&self,
+	user_id: &UserId,
+	device_id: &DeviceId,
+	algorithm: &OneTimeKeyAlgorithm,
+	_lock: &OneTimeKeysLock,
+) -> Result<(OwnedOneTimeKeyId, Raw<OneTimeKey>)> {
 	let key = (user_id, device_id, algorithm);
 	let fallback = &self.db.userdeviceidalgorithm_fallback;
-	self.writable_key_pool()?;
-	let _lock = self.lock_one_time_keys(user_id, device_id).await;
 	let entry: FallbackEntry = fallback
 		.qry(&key)
 		.await
@@ -503,10 +538,23 @@ pub async fn take_one_time_key(
 	user_id: &UserId,
 	device_id: &DeviceId,
 	key_algorithm: &OneTimeKeyAlgorithm,
-) -> Result<(OwnedKeyId<OneTimeKeyAlgorithm, OneTimeKeyName>, Raw<OneTimeKey>)> {
+) -> Result<(OwnedOneTimeKeyId, Raw<OneTimeKey>)> {
 	let otk = self.writable_key_pool()?;
-	let _lock = self.lock_one_time_keys(user_id, device_id).await;
+	let lock = self.lock_one_time_keys(user_id, device_id).await;
+	self.take_one_time_key_locked(otk, user_id, device_id, key_algorithm, &lock)
+		.await?
+		.ok_or_else(|| err!(Request(NotFound("No one-time-key found"))))
+}
 
+#[implement(super::Service)]
+async fn take_one_time_key_locked(
+	&self,
+	otk: &Arc<Map>,
+	user_id: &UserId,
+	device_id: &DeviceId,
+	key_algorithm: &OneTimeKeyAlgorithm,
+	_lock: &OneTimeKeysLock,
+) -> Result<Option<(OwnedOneTimeKeyId, Raw<OneTimeKey>)>> {
 	// Taken before the scan, so the pool read is never older than the mark's count.
 	let mark = self.services.globals.next_count();
 	let prefix = (user_id, device_id, Interfix);
@@ -517,10 +565,9 @@ pub async fn take_one_time_key(
 			});
 
 	pin_mut!(one_time_keys);
-	let (row, val) = one_time_keys
-		.try_next()
-		.await?
-		.ok_or_else(|| err!(Request(NotFound("No one-time-key found"))))?;
+	let Some((row, val)) = one_time_keys.try_next().await? else {
+		return Ok(None);
+	};
 
 	self.claim_txn(user_id, *mark, |txn| txn.del(otk, row))
 		.execute();
@@ -529,7 +576,7 @@ pub async fn take_one_time_key(
 
 	let (.., id) = row;
 
-	Ok((id.into(), serde_json::from_slice(val)?))
+	Ok(Some((id.into(), serde_json::from_slice(val)?)))
 }
 
 #[implement(super::Service)]

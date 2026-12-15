@@ -698,3 +698,47 @@ async fn device_removal_drains_the_last_key_commit() -> Result {
 	);
 	Ok(())
 }
+
+/// Queue a refill behind a claim against an empty pool. A claim can see
+/// the first fallback before that refill, or the new one-time key after
+/// it. It cannot consume the replacement fallback across those two reads.
+#[tokio::test]
+async fn a_refill_cannot_split_a_claim() -> Result {
+	use std::{pin::pin, task::Waker};
+
+	use crate::test_utils::poll_once;
+
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+	let users = &fixture.services.users;
+	let owner = user_id!("@pool:localhost");
+	let device = device_id!("OWNER");
+	let algorithm = OneTimeKeyAlgorithm::from("curve25519");
+	let fallback = &users.db.userdeviceidalgorithm_fallback;
+	let row = (owner, device, &algorithm);
+	let original = "curve25519:original";
+	let replacement = "curve25519:replacement";
+	create_devices(users, owner, &[device]).await?;
+	upload_fallback_key(users, owner, device, original).await?;
+
+	let lock = users.lock_one_time_keys(owner, device).await;
+	let mut claim = pin!(users.claim_one_time_key(owner, device, &algorithm));
+	let mut refill = pin!(async {
+		let _keys = users.lock_one_time_keys(owner, device).await;
+		pool(users).put((owner, device, 1_u64, "curve25519:fresh"), Json("fresh key"));
+		fallback.put(row, fallback_entry(replacement, false));
+	});
+	assert!(poll_once(claim.as_mut(), Waker::noop()).is_pending());
+	assert!(poll_once(refill.as_mut(), Waker::noop()).is_pending());
+	drop(lock);
+
+	let (served, ()) = tokio::join!(claim, refill);
+	assert_eq!(served?.0.as_str(), original);
+	assert_eq!(stored_fallback(fallback, row).await?, fallback_entry(replacement, false).0);
+	let (next, _) = users
+		.claim_one_time_key(owner, device, &algorithm)
+		.await?;
+	assert_eq!(next.as_str(), "curve25519:fresh");
+	Ok(())
+}

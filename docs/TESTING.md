@@ -760,3 +760,13 @@ All 13 tests also passed with core debug assertions disabled. The [native HTTP c
 The [service test](../src/service/users/tests/one_time_keys/mod.rs) keeps the device's key lock, polls removal, commits a final one-time key and a used fallback under that lock and releases it. Removal must wait, clear both stored rows and leave late uploads unable to re-create them. On the `38b1999d0` implementation, removal completed with a writer outstanding on both native profiles [above](#claims-with-incomplete-storage).
 
 With the removal change, the first service command above passed all 14 tests. The [native HTTP command](#retrying-an-uploaded-fallback-key) with `--test device_key_removal --test device_key_read_errors` added passed all four tests, including deletion and re-login with the same device ID.
+
+### Claim during a refill
+
+The [ordinary claim](https://spec.matrix.org/v1.19/client-server-api/#one-time-and-fallback-keys) can use a fallback once the device runs out of one-time keys. [Synapse](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/handlers/e2e_keys.py#L690-L748) also distinguishes this from the option to include fallback keys alongside other results. The following test concerns ordinary local selection, shared by the client and federation APIs.
+
+The [fixture](../src/service/users/tests/one_time_keys/mod.rs) holds the device lock for key operations and queues a claim before a refill. The device starts with a fallback and no one-time keys. The refill inserts one new one-time key and rotates the fallback. The claim must see the original fallback, then a later claim must see the new one-time key. The replacement fallback must remain unused.
+
+For the control, the two calls in the `026a02641` [claim path](https://github.com/iskra-app/iskra-tuwunel/blob/026a02641d60f68759ebdfe335de969ea3fb8537/src/api/client/keys/claim_keys.rs#L85-L105) were extracted into a service method with their original locking. Running `a_refill_cannot_split_a_claim` with that method returned the replacement fallback, which was never the only key available.
+
+With the lock held across selection, the [first service command](#claims-with-incomplete-storage) passed all 15 tests, including the same refill case. The [native HTTP command](#retrying-an-uploaded-fallback-key) with `--test device_key_removal --test federation_key_queries` added passed all four tests.

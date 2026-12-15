@@ -103,3 +103,7 @@ The fork uses [fallible iteration](../src/service/users/keys.rs) during duplicat
 ### Device removal and the new pool lock
 
 The upstream per-device pool lock also protects [device cleanup](../src/service/users/device.rs) here. Keep the order of the two locks and the [regression test](TESTING.md#outstanding-key-writes-at-device-removal) when integrating later changes to logout or device storage. No new column or row format is needed.
+
+### One-time and fallback key selection
+
+The [combined service operation](../src/service/users/keys.rs) shares one lock between both halves of a local claim. The single-pool methods remain available. Keep the [ordered refill case](TESTING.md#claim-during-a-refill) when updating the HTTP or federation claim paths.
