@@ -329,20 +329,19 @@ async fn remove_device_locked<'a>(
 
 	// Take the key lock after the device lock. Hold it until an upload
 	// checking for the device can no longer find its metadata.
-	{
-		let _keys = self.lock_one_time_keys(user_id, device_id).await;
-		self.remove_one_time_keys(user_id, device_id)
-			.await;
-		self.db
-			.userdeviceidalgorithm_fallback
-			.del_prefix(&(user_id, device_id, Interfix))
-			.await;
+	let keys = self.lock_one_time_keys(user_id, device_id).await;
+	self.remove_one_time_keys(user_id, device_id)
+		.await;
+	self.db
+		.userdeviceidalgorithm_fallback
+		.del_prefix(&(user_id, device_id, Interfix))
+		.await;
 
-		let userdeviceid = (user_id, device_id);
-		self.db.keyid_key.del(userdeviceid);
-		self.db.userdeviceid_metadata.del(userdeviceid);
-		self.db.oidcdevice_userdeviceid.del(userdeviceid);
-	}
+	let userdeviceid = (user_id, device_id);
+	self.db.keyid_key.del(userdeviceid);
+	self.db.userdeviceid_metadata.del(userdeviceid);
+	self.db.oidcdevice_userdeviceid.del(userdeviceid);
+	drop(keys);
 
 	self.mark_device_key_update(user_id, DeviceListChange::Deleted(device_id))
 		.await;
