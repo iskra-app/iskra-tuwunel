@@ -715,7 +715,7 @@ The [service tests](../src/service/users/tests/one_time_keys/mod.rs) hold a devi
 
 When a client repeats a successful upload, a [served fallback](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/storage/databases/main/end_to_end_keys.py#L920-L951) should remain used. Synapse compares the stored key with a canonical encoding. Here the [HTTP extractor](../src/api/router/args.rs) canonicalizes the input first. The [key service](../src/service/users/keys.rs) compares the key ID and the JSON text at its own boundary. A direct service caller supplying differently serialized bytes can still replace the record.
 
-The [native fixture](../src/main/tests/key_upload_retries.rs) submits duplicate uploads concurrently, drains the pool and repeats the fallback claim. Then it retries the used fallback upload twice, once with whitespace, and finally rotates the key. It checks classic sync, the Sliding Sync E2EE extension and the persisted change mark. The [standalone peer](../tests/complement/key_pool_test.go) has local and remote clients in the same encrypted room. It uploads IDs `z` then `a` in separate requests, expects them in upload order and checks both first use and rotation of the fallback. Both fixtures use synthetic public records. A real Olm session requires separate crypto testing.
+The [native fixture](../src/main/tests/key_upload_retries.rs) submits duplicate uploads concurrently, drains the pool and repeats the fallback claim. Then it retries the used fallback upload twice, once with whitespace, and finally rotates the key. It checks classic sync, the Sliding Sync E2EE extension and the persisted change mark. The [standalone peer](../tests/complement/key_pool_test.go) has local and remote clients in the same encrypted room. It uploads IDs `z` then `a` in separate requests, expects them in upload order and checks both first use and rotation of the fallback. Both fixtures use synthetic public records. A separate [Olm fixture](#encrypted-olm-delivery-across-federation) uses real sessions.
 
 ```sh
 TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1 nice -n 10 cargo +stable test --locked \
@@ -818,3 +818,47 @@ The [Rust fixture](../src/main/tests/sdk_swift.rs) provisions two users on a new
 A fresh process opens the same encrypted stores with separate cache paths, restores both device IDs, and requires the missed message in the recipient's room preview before requesting history by ID. It decrypts the original message and sends an encrypted reply in the other direction. Both clients log out. The fixture caps each process at 120 seconds. Failures report the phase and the numeric exit code from `Check`. Running the full test binary without `--ignored` skips this optional check.
 
 On macOS with the `f16d2c9c8` test server, the script passed in 3.99 s of test time. The server used the native test profile without default features and the SDK used SwiftPM debug. Five additional runs of the same two binaries with `TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1` passed with fresh accounts and stores in 2.48, 2.48, 2.04, 2.51 and 2.47 s. These durations include boot and shutdown. The same driver also passed when linked directly with the SDK objects from the local Iskra build. This covers two SDK clients on one Mac. It does not exercise iOS provisioning, notification delivery, or recovery on a device with no previous store.
+
+### Encrypted Olm delivery across federation
+
+The [Olm fixture](../tests/complement/olm_delivery_test.go) creates two accounts in memory with [mautrix-go v0.29.0](https://github.com/mautrix/go/tree/28acf6a0d554cfc5fbfcf1a66315431bdc590693/crypto/goolm) ([MPL-2.0](https://github.com/mautrix/go/blob/28acf6a0d554cfc5fbfcf1a66315431bdc590693/LICENSE)), already in the [pinned tester](https://github.com/matrix-construct/complement/blob/306d9d22fefd6f9d1d86a8c04544908379d1dc7c/go.mod). Neither the server nor the Rust workspace depends on it. Both clients publish their device identities and verify the other device's signature and keys through a remote query.
+
+The sender on `hs2` verifies each signed key claimed from `hs1` and establishes three distinct [Olm sessions](https://spec.matrix.org/v1.19/client-server-api/#molmv1curve25519-aes-sha2). The first uses the one-time key. The second and third use the same fallback with an identical upload between them. Each session carries an encrypted `m.dummy` to the other device and a reply, both compared with the expected identities and content after decryption. An incremental sync on the owner must still report no unused fallback algorithm and no available signed one-time key.
+
+Use the [standalone peer command](#state-across-a-history-gap) with `olm_delivery_test.go` and `^TestIskraOlmDelivery$`. With `c0ed14614` on both peers the messages decrypted but the retry incorrectly marked the served fallback unused. On `36a93a993` (ARM64 nightly test profile, all features, manifest `sha256:1ea3cfae45c8eb25eae000b42e01b20837d7f1536f535e1628c4611bb17ba2f4`) the full case passed, as did `TestIskraFederatedKeyPool`, `TestIskraKeyChanges` and `TestIskraDeviceJoin`.
+
+The same encrypted exchange passed with **Synapse 1.167.0** (`b=master,798f815`) in each position on separate runs. Use the published [Synapse Complement image](../docker/complement.sh) on amd64 or with amd64 emulation in the test VM. The local run used the latter. The tester and Tuwunel ran natively on ARM64. Pull the pinned peer once in the same Docker context.
+
+```sh
+peer="ghcr.io/element-hq/synapse/complement-synapse@sha256:45e21fdde054ff10e2643b4e40962b4d6682bc3be9ff937f31985b0201b1786d"
+docker pull --platform linux/amd64 "$peer"
+hs=hs2
+```
+
+Add the following arguments to the tester container's `docker run` before `--entrypoint`. Keep the regular Tuwunel `COMPLEMENT_BASE_IMAGE`. Repeat with `hs=hs1` and a fresh run ID. The longer timeout covers Python startup under emulation.
+
+```sh
+-e "COMPLEMENT_BASE_IMAGE_${hs}=$peer" -e "ISKRA_EXPECT_SYNAPSE=$hs" \
+-e COMPLEMENT_SPAWN_HS_TIMEOUT_SECS=75 \
+```
+
+In this mode the test checks both names and non-empty versions through [federation discovery](https://spec.matrix.org/v1.19/server-server-api/#get_matrixfederationv1version) before registration. One run exercised a remote Synapse sender and the Tuwunel key store. The other exercised the Tuwunel sender against Synapse's store. This tests pairwise encryption and delivery. The [native SDK check](#matrix-rust-sdk-cold-start) covers Megolm room messages. The synthetic ordering and rotation test `TestIskraFederatedKeyPool` also passed with each of the same two image overrides.
+
+### Duplicate upload timings
+
+Run [the standalone peer command](#state-across-a-history-gap) with `key_pool_test.go`, `^TestIskraDuplicateUploadCost$` and the desired testee image. Include the test's timing lines in the jq selection with `or ((.Output // "") | contains("duplicate keys, median"))`. The [test](../tests/complement/key_pool_test.go) sends 32 or 128 distinct signed-curve key entries on a new device, warms up with an identical retry and measures 41 more serial retries. Every response must report exactly the number retained. These synthetic public entries measure the upload path only.
+
+Three pairs on ARM64 used the nightly test profile with all features. The image order was control, candidate, candidate, control, control, candidate. Times in milliseconds are the median of three per-run medians and the median of three per-run 95th percentiles. The timer includes JSON encoding, a local HTTP round trip, response parsing and the count check. It excludes server startup and the initial writes.
+
+| Keys | [Control](#combined-federation-and-storage-run) `c0ed14614` median | Control p95 | `36a93a993` median | Candidate p95 |
+|---:|---:|---:|---:|---:|
+| 32 | 2.265 | 2.478 | 0.669 | 0.700 |
+| 128 | 18.262 | 19.047 | 1.466 | 1.627 |
+
+The comparison includes the [upstream single scan](UPSTREAM.md#one-time-key-ordering-and-synchronization) and the additional fork changes. It does not isolate a particular commit or measure concurrent writers, sustained writes to disk or external network latency.
+
+### Combined key pool run
+
+The [full ARM64 run](#complement) with `complement_results_dir=target/complement-otk-full` on the same `36a93a993` testee returned 757 pass, 108 fail and 8 skip including parents. The [result file](../tests/complement/results.jsonl) is byte-identical to [the control](#combined-federation-and-storage-run), SHA-256 `cfa990c1bf6ed63e57d074195e64b3dfe983b2b3492c6818e49c5e6b064a3719`. The [deep chain visibility guard](#rejected-events-in-the-deep-chain-test) passed. The standalone tests above and the Swift test are outside these counts. No local rerun of the separate Complement crypto suite is implied.
+
+Across the 281 process samples on each side, median peak RSS was 143,560 KiB against 142,880 for the control. P95 was 157,884 against 155,732 KiB. Maximum RSS was 196,832 KiB in `TestACLsForEDUs` against 208,888 in a different case. Total recorded CPU time was 127.14 against 135.00 seconds. The different peak cases and single samples make the paired upload measurements more useful for assessing this particular workload.

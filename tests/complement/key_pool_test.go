@@ -2,8 +2,12 @@
 package tests
 
 import (
+	"encoding/base64"
+	"fmt"
 	"net/http"
+	"sort"
 	"testing"
+	"time"
 
 	"github.com/matrix-org/complement"
 	"github.com/matrix-org/complement/client"
@@ -99,4 +103,40 @@ func TestIskraFederatedKeyPool(t *testing.T) {
 	check("rotation", 0, true)
 	claim(remote, "next", true)
 	check("new remote claim", 0, false)
+}
+
+// Compare the cost of checking a fully duplicated upload. Include the HTTP
+// exchange and decoding, and verify that the pool never grows during retries.
+func TestIskraDuplicateUploadCost(t *testing.T) {
+	d := complement.Deploy(t, 1)
+	defer d.Destroy(t)
+	for _, size := range []int{32, 128} {
+		user := d.Register(t, "hs1", helpers.RegistrationOpts{})
+		keys := make(map[string]any, size)
+		for i := 1; i <= size; i++ {
+			var value [32]byte
+			value[0] = byte(i)
+			keys[fmt.Sprintf("signed_curve25519:%04d", i)] = map[string]any{
+				"key": base64.RawStdEncoding.EncodeToString(value[:]), "signatures": map[string]any{},
+			}
+		}
+		upload := func() {
+			res := user.MustDo(t, http.MethodPost, []string{"_matrix", "client", "v3", "keys", "upload"},
+				client.WithJSONBody(t, map[string]any{"one_time_keys": keys}))
+			count := gjson.ParseBytes(client.ParseJSON(t, res)).Get("one_time_key_counts.signed_curve25519")
+			if count.Int() != int64(size) {
+				t.Fatalf("got %d held keys, want %d", count.Int(), size)
+			}
+		}
+		upload()
+		upload()
+		var times [41]time.Duration
+		for i := range times {
+			start := time.Now()
+			upload()
+			times[i] = time.Since(start)
+		}
+		sort.Slice(times[:], func(i, j int) bool { return times[i] < times[j] })
+		t.Logf("%d duplicate keys, median %s, p95 %s", size, times[20], times[38])
+	}
 }
