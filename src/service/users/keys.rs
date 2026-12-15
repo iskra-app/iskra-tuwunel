@@ -1,6 +1,5 @@
 use std::{
 	collections::{BTreeMap, BTreeSet},
-	convert::identity,
 	mem,
 	sync::Arc,
 };
@@ -141,8 +140,7 @@ type OtkRowKey<'a> = (&'a UserId, &'a DeviceId, u64, &'a OneTimeKeyId);
 ///
 /// Keys are taken in the map's order up to `limit`, an already held one counting
 /// toward it. The device's key lock is held from the duplicate check through the
-/// commit, so concurrent uploads of one key store it once. Without the MSC4225
-/// pool column nothing is stored.
+/// commit, so concurrent uploads of one key store it once.
 #[implement(super::Service)]
 pub async fn add_one_time_keys(
 	&self,
@@ -151,10 +149,6 @@ pub async fn add_one_time_keys(
 	keys: &BTreeMap<OwnedOneTimeKeyId, Raw<OneTimeKey>>,
 	limit: usize,
 ) -> Result {
-	let Some(otk) = self.db.onetimekeyid4225_otk.as_ref() else {
-		return Ok(());
-	};
-
 	let window_len = keys.len().min(limit);
 	let Some(window_end) = window_len
 		.checked_sub(1)
@@ -163,22 +157,25 @@ pub async fn add_one_time_keys(
 		return Ok(());
 	};
 
+	let otk = self.writable_key_pool()?;
 	let _lock = self.lock_one_time_keys(user_id, device_id).await;
 	let prefix = (user_id, device_id, Interfix);
-	let held = otk
-		.keys_prefix(&prefix)
-		.ignore_err()
-		.ready_filter(|(.., id): &OtkRowKey<'_>| *id <= &**window_end)
-		.ready_filter_map(|(.., id)| keys.get_key_value(id).map(|(id, _)| id))
-		.map(Ok)
-		.ready_try_fold(BTreeSet::new(), |mut held, id| {
-			held.insert(id);
-
-			// The window's last distinct key ends the scan with the set as the error.
-			if held.len() < window_len { Ok(held) } else { Err(held) }
-		})
-		.unwrap_or_else(identity)
-		.await;
+	let mut held = BTreeSet::new();
+	{
+		let stored = otk.keys_prefix::<OtkRowKey<'_>, _>(&prefix);
+		pin_mut!(stored);
+		while let Some((.., id)) = stored.try_next().await? {
+			// Keep the request's ID. The cursor's copy expires on the next poll.
+			if id <= &**window_end
+				&& let Some((key, _)) = keys.get_key_value(id)
+			{
+				held.insert(key);
+				if held.len() == window_len {
+					break;
+				}
+			}
+		}
+	}
 
 	let mut txn = self.services.db.txn();
 	// Hold the oldest permit so the retirement frontier cannot pass this batch
@@ -214,6 +211,20 @@ pub async fn add_one_time_keys(
 	drop(oldest_count);
 
 	Ok(())
+}
+
+/// An unavailable pool cannot prove exhaustion. A read-only replica cannot
+/// retire a claimed key or mark a fallback used on the primary.
+#[implement(super::Service)]
+fn writable_key_pool(&self) -> Result<&Arc<Map>> {
+	if self.services.db.is_read_only() {
+		return Err!(Database("Cannot change device keys on a read-only database"));
+	}
+
+	self.db
+		.onetimekeyid4225_otk
+		.as_ref()
+		.ok_or_else(|| err!(Database("one-time-key column unavailable")))
 }
 
 /// Locks one device's one-time and fallback keys against concurrent uploads and
@@ -299,6 +310,11 @@ where
 		})
 		.collect();
 
+	if keys.is_empty() {
+		return Ok(());
+	}
+
+	self.writable_key_pool()?;
 	let _lock = self.lock_one_time_keys(user_id, device_id).await;
 	let changes: FallbackUploads<'a> = keys
 		.into_iter()
@@ -360,7 +376,7 @@ async fn fallback_change<'a>(
 		.userdeviceidalgorithm_fallback
 		.qry(&(user_id, device_id, key_id.algorithm()))
 		.await
-		.optional()?;
+		.present()?;
 
 	let unchanged = stored
 		.as_ref()
@@ -403,6 +419,7 @@ pub async fn take_fallback_key(
 ) -> Result<(OwnedKeyId<OneTimeKeyAlgorithm, OneTimeKeyName>, Raw<OneTimeKey>)> {
 	let key = (user_id, device_id, algorithm);
 	let fallback = &self.db.userdeviceidalgorithm_fallback;
+	self.writable_key_pool()?;
 	let _lock = self.lock_one_time_keys(user_id, device_id).await;
 	let entry: FallbackEntry = fallback
 		.qry(&key)
@@ -487,24 +504,22 @@ pub async fn take_one_time_key(
 	device_id: &DeviceId,
 	key_algorithm: &OneTimeKeyAlgorithm,
 ) -> Result<(OwnedKeyId<OneTimeKeyAlgorithm, OneTimeKeyName>, Raw<OneTimeKey>)> {
-	let Some(otk) = self.db.onetimekeyid4225_otk.as_ref() else {
-		return Err!(Request(NotFound("No one-time-key found")));
-	};
-
+	let otk = self.writable_key_pool()?;
 	let _lock = self.lock_one_time_keys(user_id, device_id).await;
 
 	// Taken before the scan, so the pool read is never older than the mark's count.
 	let mark = self.services.globals.next_count();
 	let prefix = (user_id, device_id, Interfix);
-	let one_time_keys = otk
-		.stream_prefix(&prefix)
-		.ignore_err()
-		.ready_filter(|(row, _): &(OtkRowKey<'_>, &[u8])| row.3.algorithm() == *key_algorithm);
+	let one_time_keys =
+		otk.stream_prefix(&prefix)
+			.ready_try_filter(|(row, _): &(OtkRowKey<'_>, &[u8])| {
+				row.3.algorithm() == *key_algorithm
+			});
 
 	pin_mut!(one_time_keys);
 	let (row, val) = one_time_keys
-		.next()
-		.await
+		.try_next()
+		.await?
 		.ok_or_else(|| err!(Request(NotFound("No one-time-key found"))))?;
 
 	self.claim_txn(user_id, *mark, |txn| txn.del(otk, row))
@@ -631,9 +646,7 @@ pub async fn remove_one_time_keys(&self, user_id: &UserId, device_id: &DeviceId)
 /// clients were never told.
 #[implement(super::Service)]
 pub async fn clear_one_time_keys(&self, user_id: Option<&UserId>) -> Result<(usize, usize)> {
-	let Some(otk) = self.db.onetimekeyid4225_otk.as_ref() else {
-		return Err!(Database("one-time-key column unavailable"));
-	};
+	let otk = self.writable_key_pool()?;
 
 	// An empty prefix spans the whole pool.
 	let prefix = user_id

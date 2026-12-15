@@ -5,7 +5,7 @@
 
 use futures::future::try_join;
 use serde_json::json;
-use tuwunel_core::Result;
+use tuwunel_core::{Result, ruma::DeviceId};
 use tuwunel_service::Services;
 
 use self::{
@@ -132,5 +132,65 @@ async fn assert_keys(owner: &Client<'_>, count: u64, unused: bool, phase: &str) 
 			"{phase} / {source} usage"
 		);
 	}
+	Ok(())
+}
+
+#[test]
+fn a_damaged_pool_does_not_consume_a_fallback_key() -> Result {
+	boot("key-claim-read-error", OPTIONS, damaged_pool)
+}
+
+async fn damaged_pool(services: &Services, base: &str) -> Result {
+	let user = register(services, "damagedpool", OWNER).await?;
+	let other = register(services, "anotherpool", PEER).await?;
+	let owner = Client { services, base, token: OWNER };
+	let peer = Client { services, base, token: PEER };
+	let identity = owner.get("account/whoami").await?;
+	let peer_identity = peer.get("account/whoami").await?;
+	let device = field(&identity, "device_id")?;
+	let peer_device = field(&peer_identity, "device_id")?;
+	let user_id = user.as_str();
+	let other_id = other.as_str();
+	let fallback = json!({"signed_curve25519:reserve": {
+		"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE", "signatures": {}, "fallback": true,
+	}});
+	let single = json!({"signed_curve25519:available": {
+		"key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "signatures": {},
+	}});
+	owner
+		.post("keys/upload", &json!({"fallback_keys": fallback}))
+		.await?;
+	peer.post("keys/upload", &json!({"one_time_keys": single}))
+		.await?;
+	let mark = services
+		.users
+		.last_one_time_keys_update(&user)
+		.await;
+	let pool = &services.db["onetimekeyid4225_otk"];
+	let invalid = (&*user, <&DeviceId>::from(device), 0_u64, "invalid");
+	pool.put_raw(invalid, br#""unreadable ID""#);
+
+	let batch = json!({"one_time_keys": {
+		user_id: {device: ALGORITHM},
+		other_id: {peer_device: ALGORITHM},
+	}});
+	let result = peer.post("keys/claim", &batch).await?;
+	let claims = &result["one_time_keys"];
+	assert_eq!(claims[other_id][peer_device], single);
+	assert!(claims.get(user_id).is_none(), "a broken pool must not select fallback");
+	assert_eq!(
+		services
+			.users
+			.last_one_time_keys_update(&user)
+			.await,
+		mark
+	);
+
+	pool.del(invalid);
+	assert_keys(&owner, 0, true, "recovered device").await?;
+	let retry = peer.post("keys/claim", &batch).await?;
+	assert_eq!(retry["one_time_keys"][user_id][device], fallback);
+	assert!(retry["one_time_keys"].get(other_id).is_none());
+	assert_keys(&owner, 0, false, "depleted pool").await?;
 	Ok(())
 }

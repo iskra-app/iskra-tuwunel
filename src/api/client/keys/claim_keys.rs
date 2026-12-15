@@ -15,7 +15,7 @@ use ruma::{
 };
 use tuwunel_core::{
 	Result,
-	utils::{IterStream, stream::BroadbandExt},
+	utils::{IterStream, result::NotFound, stream::BroadbandExt},
 };
 use tuwunel_service::{
 	Services,
@@ -88,7 +88,8 @@ async fn collect_local_one_time_keys(services: &Services, users: &[LocalClaim<'_
 			.users
 			.take_one_time_key(user_id, device_id, algorithm)
 			.await
-			.ok();
+			.present()
+			.ok()?;
 
 		// MSC2732: serve the fallback key when the one-time pool is empty.
 		let key = match key {

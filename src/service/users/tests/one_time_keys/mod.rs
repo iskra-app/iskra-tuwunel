@@ -17,7 +17,7 @@ use tuwunel_core::{Result, config::Figment};
 use tuwunel_database::{Deserialized, Json, Map};
 
 use crate::{
-	test_utils::{create_devices, fixture, released_after},
+	test_utils::{create_devices, fixture, phased_fixture, released_after},
 	users::Service,
 };
 
@@ -548,4 +548,100 @@ fn restore(map: &Map, rows: &[Row]) {
 	for (key, val) in rows {
 		map.insert(key, val);
 	}
+}
+
+/// An unreadable index entry is neither a missing upload nor an exhausted
+/// pool. Preserve its bytes and any later keys until it can be recovered.
+#[tokio::test]
+async fn an_unreadable_pool_index_stops_both_upload_and_claim() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+	let users = &fixture.services.users;
+	let owner = user_id!("@pool:localhost");
+	let device = device_id!("OWNER");
+	let algorithm = OneTimeKeyAlgorithm::from("curve25519");
+	create_devices(users, owner, &[device]).await?;
+	upload_one_time_keys(users, owner, device, &["first"]).await?;
+	let otk = pool(users);
+	let damaged = (owner, device, 0_u64, "invalid");
+	otk.put_raw(damaged, br#""unreadable ID""#);
+	let original = rows(otk).await?;
+	let mark = users.last_one_time_keys_update(owner).await;
+
+	let upload = upload_one_time_keys(users, owner, device, &["another"]).await;
+	let claim = users
+		.take_one_time_key(owner, device, &algorithm)
+		.await;
+	let bad_upload = upload.expect_err("the held keys could not be enumerated");
+	let bad_claim = claim.expect_err("the oldest key could not be determined");
+	assert!(!bad_upload.is_missing());
+	assert!(!bad_claim.is_missing());
+	assert_eq!(rows(otk).await?, original);
+	assert_eq!(users.last_one_time_keys_update(owner).await, mark);
+
+	otk.del(damaged);
+	upload_one_time_keys(users, owner, device, &["another"]).await?;
+	for expected in ["curve25519:first", "curve25519:another"] {
+		let (key, _) = users
+			.take_one_time_key(owner, device, &algorithm)
+			.await?;
+		assert_eq!(key.as_str(), expected);
+	}
+	Ok(())
+}
+
+/// An offline copy must never hand out its replica of a live device's key.
+/// Read the pool to check it, then reopen writable and consume it once.
+#[tokio::test]
+async fn read_only_key_pools_are_observable_but_cannot_issue_keys() -> Result {
+	let config = |phase| {
+		Figment::new()
+			.merge(("rocksdb.read_only", phase == 1))
+			.merge(("database_migrations", false))
+	};
+	let Some((phase, fixture)) = phased_fixture(3, config).await? else {
+		return Ok(());
+	};
+	let services = &fixture.services;
+	let users = &services.users;
+	let owner = user_id!("@pool:localhost");
+	let device = device_id!("OWNER");
+	let algorithm = OneTimeKeyAlgorithm::from("curve25519");
+	if phase == 0 {
+		create_devices(users, owner, &[device]).await?;
+		upload_one_time_keys(users, owner, device, &["first"]).await?;
+		upload_fallback_key(users, owner, device, "curve25519:reserve").await?;
+		return services.db.engine.sync();
+	}
+
+	let counts = users.count_one_time_keys(owner, device).await;
+	assert_eq!(counts.get(&algorithm), Some(&UInt::from(1_u32)));
+	if phase == 1 {
+		let pending = services.globals.pending_count();
+		let claim = users
+			.take_one_time_key(owner, device, &algorithm)
+			.await;
+		let fallback = users
+			.take_fallback_key(owner, device, &algorithm)
+			.await;
+		let upload = upload_one_time_keys(users, owner, device, &["second"]).await;
+		let rotate = upload_fallback_key(users, owner, device, "curve25519:late").await;
+		assert!(claim.is_err_and(|e| !e.is_missing()));
+		assert!(fallback.is_err_and(|e| !e.is_missing()));
+		assert!(upload.is_err_and(|e| !e.is_missing()));
+		assert!(rotate.is_err_and(|e| !e.is_missing()));
+		assert_eq!(services.globals.pending_count(), pending);
+		return Ok(());
+	}
+	let (key, _) = users
+		.take_one_time_key(owner, device, &algorithm)
+		.await?;
+	assert_eq!(key.as_str(), "curve25519:first");
+	assert!(rows(pool(users)).await?.is_empty());
+	let (key, _) = users
+		.take_fallback_key(owner, device, &algorithm)
+		.await?;
+	assert_eq!(key.as_str(), "curve25519:reserve");
+	Ok(())
 }

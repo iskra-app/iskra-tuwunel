@@ -95,3 +95,7 @@ Jason Volk's [`f6209c332`](https://github.com/matrix-construct/tuwunel/commit/f6
 ### Key upload diagnostics
 
 The fork replaces raw key fields and decoder text in [device uploads](../src/api/client/keys/upload_keys.rs) and [one-time key validation](../src/service/users/keys.rs) with fixed diagnostics. [A local test](TESTING.md#key-upload-diagnostics) checks both the response and the log. A stored device key is considered missing only on a missing-record error.
+
+### Incomplete key storage
+
+The fork uses [fallible iteration](../src/service/users/keys.rs) during duplicate detection and claims. The [claim helper](../src/api/client/keys/claim_keys.rs) distinguishes a depleted pool from a failed read. Both sync mark dispatch and one-time key mutation require a writable store. The index representation is unchanged. Upstream candidates should include [both test configurations](TESTING.md#claims-with-incomplete-storage).

@@ -730,3 +730,25 @@ Use [the standalone peer command](#state-across-a-history-gap) with `key_pool_te
 The [device upload test](../src/main/tests/device_key_read_errors.rs) adds a synthetic marker to an unchanged identity key, malformed client input and malformed one-time and fallback keys. It watches logging across the request and keeps just a Boolean. Run the [native HTTP command](#retrying-an-uploaded-fallback-key) with `--test device_key_read_errors`.
 
 At `d2009c217` the marker appeared in **both** the HTTP 400 response and the server log. The [route](../src/api/client/keys/upload_keys.rs) included decoder details when reporting malformed device keys. Diagnostics in the [key service](../src/service/users/keys.rs) could also include the original key object. The test checks the response code, the Matrix error kind and the absence of the marker while retaining the existing assertions about stored bytes and signatures. After the fix the macOS test returned HTTP 400 `M_BAD_JSON` without the marker in either place. The stored-byte checks passed.
+
+### Claims with incomplete storage
+
+A [claim](https://spec.matrix.org/v1.19/client-server-api/#post_matrixclientv3keysclaim) can omit a device which has no available key. A fallback is eligible when the one-time pool is exhausted. A storage error does not establish that fact. The [federation route](https://spec.matrix.org/v1.19/server-server-api/#post_matrixfederationv1userkeysclaim) uses the same [local claim code](../src/api/client/keys/claim_keys.rs).
+
+The [index test](../src/service/users/tests/one_time_keys/mod.rs) seeds an unreadable identifier ahead of a valid key. Upload and claim must return a storage error without consuming any later key. The [HTTP test](../src/main/tests/key_upload_retries.rs) requests keys for both a damaged pool with a fallback and a healthy user. Only the healthy key can be returned. After restoring the damaged index, the fallback must still be unused and claimable.
+
+On the `38b1999d0` service code, the [stream adapter](../src/core/utils/stream/ignore.rs) panicked on the unreadable entry with debug assertions. Rebuilding just `tuwunel_core` with assertions disabled let an upload succeed without a complete duplicate check. These are native test builds, including the second one.
+
+```sh
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 nice -n 10 cargo +stable test --locked --no-default-features \
+  -p tuwunel_service --config 'profile.test.package.tuwunel_service.debug=0' \
+  --lib --jobs 1 -- users::tests::one_time_keys:: --test-threads=2
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 nice -n 10 cargo +stable test --locked --no-default-features \
+  -p tuwunel_service --config 'profile.test.package.tuwunel_service.debug=0' \
+  --config 'profile.test.package.tuwunel_core.debug-assertions=false' --lib --jobs 1 \
+  -- users::tests::one_time_keys:: --test-threads=2
+```
+
+The [three-phase fixture](../src/service/users/tests/one_time_keys/mod.rs) seeds one key of each kind, then opens the same database read-only in a second process. On `38b1999d0` the first claim panicked while trying to persist the counter. With the guard, counts are readable, both uploads and both claims fail without advancing the counter, and a final writable process consumes the original keys. All 13 tests selected by the first command passed on macOS.
+
+All 13 tests also passed with core debug assertions disabled. The [native HTTP command](#retrying-an-uploaded-fallback-key) with `--test device_key_read_errors --test federation_key_queries` added passed all four tests, including the mixed claim and the federation room-sharing checks.

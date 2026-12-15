@@ -79,3 +79,11 @@ For [send_join](../src/api/federation/send_join.rs) and [send_knock](../src/api/
 ### Key upload diagnostics
 
 On [`/keys/upload`](https://spec.matrix.org/v1.19/client-server-api/#post_matrixclientv3keysupload) the intended keys are public, but a malformed field can carry arbitrary client data. Use fixed messages for invalid input, identical retries and unreadable stored keys. A decoder error can include the original field value even if the request itself is omitted. The [regression](TESTING.md#key-upload-diagnostics) covers the client response and server log in this upload path. It does not cover external tracing, reverse proxies or every key API.
+
+### Incomplete one-time key storage
+
+A fallback is reusable. Handing it out changes the device's first-use state and can cause the client to rotate it. Treat only a complete search with no matching one-time key as exhaustion. On a read error omit this device from the claim. Preserve claims for other devices and never serve the affected device's fallback. Local omissions do not add a remote server to `failures`.
+
+[Storage tests](TESTING.md#claims-with-incomplete-storage) cover an unreadable index and a read-only copy. The service also refuses claims when the pool column is unavailable. Counters can be observed on the copy, but claiming, uploading and clearing keys need a writable primary. The checks concern the pool index. An invalid **value** found under a readable ID still follows the existing rule that removes the row on claim. A writable restore still requires [clearing old one-time keys](backups.md) before accepting traffic.
+
+Review key selection, state changes on first use, recovery of damaged storage and the replica boundary separately before deployment.
