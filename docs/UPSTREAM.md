@@ -99,3 +99,7 @@ The fork replaces raw key fields and decoder text in [device uploads](../src/api
 ### Incomplete key storage
 
 The fork uses [fallible iteration](../src/service/users/keys.rs) during duplicate detection and claims. The [claim helper](../src/api/client/keys/claim_keys.rs) distinguishes a depleted pool from a failed read. Both sync mark dispatch and one-time key mutation require a writable store. The index representation is unchanged. Upstream candidates should include [both test configurations](TESTING.md#claims-with-incomplete-storage).
+
+### Device removal and the new pool lock
+
+The upstream per-device pool lock also protects [device cleanup](../src/service/users/device.rs) here. Keep the order of the two locks and the [regression test](TESTING.md#outstanding-key-writes-at-device-removal) when integrating later changes to logout or device storage. No new column or row format is needed.

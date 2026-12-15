@@ -752,3 +752,11 @@ TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 nice -n 10 cargo +stable t
 The [three-phase fixture](../src/service/users/tests/one_time_keys/mod.rs) seeds one key of each kind, then opens the same database read-only in a second process. On `38b1999d0` the first claim panicked while trying to persist the counter. With the guard, counts are readable, both uploads and both claims fail without advancing the counter, and a final writable process consumes the original keys. All 13 tests selected by the first command passed on macOS.
 
 All 13 tests also passed with core debug assertions disabled. The [native HTTP command](#retrying-an-uploaded-fallback-key) with `--test device_key_read_errors --test federation_key_queries` added passed all four tests, including the mixed claim and the federation room-sharing checks.
+
+### Outstanding key writes at device removal
+
+[Device removal](https://spec.matrix.org/v1.19/client-server-api/#delete_matrixclientv3devicesdeviceid) retires the device. [Synapse](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/storage/databases/main/end_to_end_keys.py#L1687-L1725) deletes its identity, one-time and fallback keys together. In Iskra Tuwunel, a writer checking that a device exists must finish its commit before cleanup can pass it.
+
+The [service test](../src/service/users/tests/one_time_keys/mod.rs) keeps the device's key lock, polls removal, commits a final one-time key and a used fallback under that lock and releases it. Removal must wait, clear both stored rows and leave late uploads unable to re-create them. On the `38b1999d0` implementation, removal completed with a writer outstanding on both native profiles [above](#claims-with-incomplete-storage).
+
+With the removal change, the first service command above passed all 14 tests. The [native HTTP command](#retrying-an-uploaded-fallback-key) with `--test device_key_removal --test device_key_read_errors` added passed all four tests, including deletion and re-login with the same device ID.

@@ -319,15 +319,6 @@ async fn remove_device_locked<'a>(
 		.await
 		.ok();
 
-	self.remove_one_time_keys(user_id, device_id)
-		.await;
-
-	// MSC2732: drop fallback keys for this device.
-	self.db
-		.userdeviceidalgorithm_fallback
-		.del_prefix(&(user_id, device_id, Interfix))
-		.await;
-
 	// MSC3890: drop this device's local notification settings.
 	let event_type = format!("org.matrix.msc3890.local_notification_settings.{device_id}").into();
 	self.services
@@ -336,11 +327,22 @@ async fn remove_device_locked<'a>(
 		.await
 		.ok();
 
-	let userdeviceid = (user_id, device_id);
+	// Take the key lock after the device lock. Hold it until an upload
+	// checking for the device can no longer find its metadata.
+	{
+		let _keys = self.lock_one_time_keys(user_id, device_id).await;
+		self.remove_one_time_keys(user_id, device_id)
+			.await;
+		self.db
+			.userdeviceidalgorithm_fallback
+			.del_prefix(&(user_id, device_id, Interfix))
+			.await;
 
-	self.db.keyid_key.del(userdeviceid);
-	self.db.userdeviceid_metadata.del(userdeviceid);
-	self.db.oidcdevice_userdeviceid.del(userdeviceid);
+		let userdeviceid = (user_id, device_id);
+		self.db.keyid_key.del(userdeviceid);
+		self.db.userdeviceid_metadata.del(userdeviceid);
+		self.db.oidcdevice_userdeviceid.del(userdeviceid);
+	}
 
 	self.mark_device_key_update(user_id, DeviceListChange::Deleted(device_id))
 		.await;

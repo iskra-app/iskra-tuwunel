@@ -645,3 +645,56 @@ async fn read_only_key_pools_are_observable_but_cannot_issue_keys() -> Result {
 	assert_eq!(key.as_str(), "curve25519:reserve");
 	Ok(())
 }
+
+/// An upload or a first fallback claim can still be waiting to commit when
+/// the device is removed. Simulate both writes under their shared lock.
+#[tokio::test]
+async fn device_removal_drains_the_last_key_commit() -> Result {
+	use std::{pin::pin, time::Duration};
+
+	use tokio::time::timeout;
+
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+	let users = &fixture.services.users;
+	let owner = user_id!("@pool:localhost");
+	let device = device_id!("OWNER");
+	let algorithm = OneTimeKeyAlgorithm::from("curve25519");
+	create_devices(users, owner, &[device]).await?;
+	upload_one_time_keys(users, owner, device, &["initial"]).await?;
+	upload_fallback_key(users, owner, device, "curve25519:reserve").await?;
+
+	let lock = users.lock_one_time_keys(owner, device).await;
+	let mut removal = pin!(users.remove_device(owner, device));
+	assert!(
+		timeout(Duration::from_millis(200), removal.as_mut())
+			.await
+			.is_err(),
+		"device removal finished with a key commit outstanding"
+	);
+	pool(users).put((owner, device, u64::MAX, "curve25519:last"), Json("last key"));
+	users
+		.db
+		.userdeviceidalgorithm_fallback
+		.put((owner, device, &algorithm), fallback_entry("curve25519:reserve", true));
+	drop(lock);
+	removal.await;
+	assert!(!users.try_device_exists(owner, device).await?);
+	assert!(rows(pool(users)).await?.is_empty());
+	assert!(
+		rows(&users.db.userdeviceidalgorithm_fallback)
+			.await?
+			.is_empty()
+	);
+
+	upload_one_time_keys(users, owner, device, &["late"]).await?;
+	upload_fallback_key(users, owner, device, "curve25519:late").await?;
+	assert!(rows(pool(users)).await?.is_empty());
+	assert!(
+		rows(&users.db.userdeviceidalgorithm_fallback)
+			.await?
+			.is_empty()
+	);
+	Ok(())
+}
