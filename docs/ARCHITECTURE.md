@@ -61,6 +61,8 @@ The service bounds the returned array before decoding the events. In strict room
 
 A normal placement can commit between the first snapshot read and the position lookup. On that path the reader checks for the committed snapshot again before falling back. Backfill positions have no corresponding snapshot. An ordinary event with its own snapshot incurs no extra lookup.
 
+A [thread walk](../src/service/rooms/pdu_metadata/bundling.rs) already reads accepted replies by position. If the event has neither its own snapshot nor a reverse mapping, the visibility check can read the exact position in the root's room again. The stored event and room IDs must match. This exceptional read never repairs the index or authorizes a subsequent lookup by ID. The sender's private fields still require a successful reload by ID.
+
 ### Device tracking after an interval offline
 
 The [key changes route](../src/api/client/keys/get_key_changes.rs) reads the user and room change streams for `(from, to]` and checks current sharing once per distinct peer. The [users service](../src/service/users/device_lists.rs) computes departures from the existing timeline snapshots and the requesting user's retained memberships. It needs no new database rows. A departure affects peers who shared an encrypted room at the start. In a retained room, only replaced or removed state entries can lose a join.

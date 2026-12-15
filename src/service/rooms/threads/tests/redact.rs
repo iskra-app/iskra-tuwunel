@@ -695,6 +695,33 @@ async fn own_latest_reload_failure_drops_the_summary() -> Result {
 }
 
 #[tokio::test]
+async fn a_thread_cannot_recover_its_reply_from_another_room() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let room = Room::new(services).await?;
+	let other = Room::create(services, room_id!("!other:localhost")).await?;
+	let [root, latest] = ["root", "latest"].map(id);
+	room.append(1, &root, text()).await?;
+	let row = room.append(2, &latest, thread(&root)).await?;
+	let reader = user_id!("@bob:localhost");
+	assert_eq!(room.latest(&root).await?, json!(latest));
+
+	// Leave the relation index pointing at a row whose room no longer matches
+	// the root, in two world-readable rooms. Both lookup paths must refuse it.
+	let (_, foreign) = other.store(PduCount::Normal(3), &latest, thread(&root))?;
+	services.db["pduid_pdu"].raw_put(row, Json(&foreign));
+	let served = room.served(&root, reader).await?;
+	assert!(served["unsigned"].get("m.relations").is_none());
+	services.db["eventid_pduid"].remove(latest.as_bytes());
+	let served = room.served(&root, reader).await?;
+	assert!(served["unsigned"].get("m.relations").is_none());
+	Ok(())
+}
+
+#[tokio::test]
 async fn replacement_error_omits_the_redacted_latest_and_decrements_count() -> Result {
 	let Some(fixture) = fixture(Figment::new()).await? else {
 		return Ok(());

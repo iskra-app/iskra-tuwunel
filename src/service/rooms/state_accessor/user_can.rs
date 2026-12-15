@@ -125,12 +125,31 @@ pub async fn user_can_redact(
 /// the room whatever its history visibility, and even when the event's state
 /// fails to read, though not when the room has no state at all.
 #[implement(super::Service)]
+pub fn user_can_see_event<'a, Pdu>(
+	&'a self,
+	user_id: &'a UserId,
+	pdu: &'a Pdu,
+) -> impl Future<Output = bool> + Send + 'a
+where
+	Pdu: Event + 'a,
+{
+	self.user_can_see_event_at(user_id, pdu, None)
+}
+
+/// A relation walk can supply the position it read directly. Only the exact
+/// accepted event at that position can stand in for an absent reverse index.
+#[implement(super::Service)]
 #[tracing::instrument(skip_all, level = "trace")]
-pub async fn user_can_see_event<Pdu>(&self, user_id: &UserId, pdu: &Pdu) -> bool
+pub(crate) async fn user_can_see_event_at<Pdu>(
+	&self,
+	user_id: &UserId,
+	pdu: &Pdu,
+	at: Option<PduCount>,
+) -> bool
 where
 	Pdu: Event,
 {
-	let visible = match self.event_snapshot(pdu).await {
+	let visible = match self.event_snapshot(pdu, at).await {
 		| Ok(None) => return false,
 		| Err(error) => Err(error),
 		| Ok(Some(snapshot)) => {
@@ -172,7 +191,7 @@ pub async fn try_user_can_see_event<Pdu>(&self, user_id: &UserId, pdu: &Pdu) -> 
 where
 	Pdu: Event,
 {
-	let visible = match self.event_snapshot(pdu).await {
+	let visible = match self.event_snapshot(pdu, None).await {
 		| Ok(None) => return Ok(false),
 		| Err(error) => Err(error),
 		| Ok(Some(snapshot)) => {
@@ -201,7 +220,7 @@ where
 /// event snapshot or a position only the exact event in installed state
 /// can inherit the room's visibility.
 #[implement(super::Service)]
-async fn event_snapshot<Pdu>(&self, pdu: &Pdu) -> Result<Option<Snapshot>>
+async fn event_snapshot<Pdu>(&self, pdu: &Pdu, at: Option<PduCount>) -> Result<Option<Snapshot>>
 where
 	Pdu: Event,
 {
@@ -214,30 +233,54 @@ where
 		return Ok(Some(Snapshot { shortstatehash, recorded: true }));
 	}
 
-	self.snapshot_fallback(pdu).await
+	self.snapshot_fallback(pdu, at).await
 }
 
 /// Uses one current snapshot for both the state lookup and visibility.
 #[implement(super::Service)]
 #[cfg_attr(debug_assertions, tuwunel_core::async_noinline)]
-async fn snapshot_fallback<'a, Pdu>(&'a self, pdu: &'a Pdu) -> Result<Option<Snapshot>>
+async fn snapshot_fallback<'a, Pdu>(
+	&'a self,
+	pdu: &'a Pdu,
+	at: Option<PduCount>,
+) -> Result<Option<Snapshot>>
 where
 	Pdu: Event + 'a,
 {
 	let id = pdu.event_id();
 	let state = &self.services.state;
-	let position = self.services.timeline.pdu_position(id).await?;
-	let unplaced = match position.pdu_id(id)? {
+	let timeline = &self.services.timeline;
+	let position = timeline.pdu_position(id).await?.pdu_id(id)?;
+	let count = match (position, at) {
+		| (Some(row), Some(count)) if row.pdu_count() != count => return Ok(None),
+		| (Some(row), _) => Some(row.pdu_count()),
+		| (None, None) => None,
+		| (None, Some(count)) => {
+			// A count by itself proves nothing about a particular reply.
+			let Some(row) = timeline
+				.get_pdu_at(pdu.room_id(), count)
+				.await
+				.present()?
+			else {
+				return Ok(None);
+			};
+			if row.event_id() != id || row.room_id() != pdu.room_id() {
+				return Ok(None);
+			}
+			Some(count)
+		},
+	};
+	let unplaced = match count {
 		| None => {
 			let Some(key) = pdu.state_key() else {
 				return Ok(None);
 			};
 			Some(pdu.kind().with_state_key(key))
 		},
-		| Some(row) => {
+		| Some(count) => {
 			// A live append can commit between the snapshot and position reads.
 			// Backfilled positions have no accompanying snapshot to recheck.
-			if matches!(row.pdu_count(), PduCount::Normal(_))
+			if matches!(count, PduCount::Normal(_))
 				&& let Some(shortstatehash) = state.pdu_shortstatehash(id).await.present()?
 			{
 				return Ok(Some(Snapshot { shortstatehash, recorded: true }));

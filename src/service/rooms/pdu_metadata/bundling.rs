@@ -1,5 +1,5 @@
 use futures::{Stream, StreamExt, TryFutureExt, pin_mut};
-use ruma::{UserId, events::ignored_user_list::IgnoredUserListEventContent};
+use ruma::{RoomId, UserId, events::ignored_user_list::IgnoredUserListEventContent};
 use tuwunel_core::{
 	Result,
 	arrayvec::ArrayVec,
@@ -206,7 +206,9 @@ async fn thread_view(&self, sender_user: &UserId, pdu: &Pdu) -> Option<(usize, O
 
 	let latest_shown = match self.services.timeline.get_pdu(&latest_id).await {
 		| Err(_) => false,
-		| Ok(latest) => self.shown_to(sender_user, ignored, &latest).await,
+		| Ok(latest) =>
+			self.shown_to(sender_user, ignored, pdu.room_id(), &latest, None)
+				.await,
 	};
 
 	let ignores_nobody = ignored.is_none_or(|list| list.ignored_users.is_empty());
@@ -227,7 +229,7 @@ async fn thread_view(&self, sender_user: &UserId, pdu: &Pdu) -> Option<(usize, O
 	}
 
 	let (hidden, newest_shown) = self
-		.walk_replies(sender_user, ignored, root_id)
+		.walk_replies(sender_user, ignored, pdu.room_id(), root_id)
 		.await;
 
 	match latest_shown {
@@ -334,13 +336,16 @@ async fn shown_to(
 	&self,
 	sender_user: &UserId,
 	ignored: Option<&IgnoredUserListEventContent>,
+	room_id: &RoomId,
 	pdu: &Pdu,
+	at: Option<PduCount>,
 ) -> bool {
-	!is_ignored_event(ignored, pdu)
+	pdu.room_id() == room_id
+		&& !is_ignored_event(ignored, pdu)
 		&& self
 			.services
 			.state_accessor
-			.user_can_see_event(sender_user, pdu)
+			.user_can_see_event_at(sender_user, pdu, at)
 			.await
 }
 
@@ -380,6 +385,7 @@ async fn walk_replies<'a>(
 	&'a self,
 	sender_user: &'a UserId,
 	ignored: Option<&'a IgnoredUserListEventContent>,
+	room_id: &'a RoomId,
 	root_id: RawPduId,
 ) -> (usize, Option<Pdu>) {
 	let limit = self
@@ -394,8 +400,10 @@ async fn walk_replies<'a>(
 		.threads
 		.thread_replies(root_id, limit)
 		.ignore_err()
-		.fold((0, None), async |(hidden, newest): (usize, Option<Pdu>), (_, reply)| {
-			let shown = self.shown_to(sender_user, ignored, &reply).await;
+		.fold((0, None), async |(hidden, newest): (usize, Option<Pdu>), (count, reply)| {
+			let shown = self
+				.shown_to(sender_user, ignored, room_id, &reply, Some(count))
+				.await;
 
 			match shown {
 				| true => (hidden, newest.or(Some(reply))),

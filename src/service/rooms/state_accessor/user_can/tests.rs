@@ -160,6 +160,14 @@ async fn pending_messages_do_not_inherit_public_visibility() -> Result {
 	let event = services.timeline.get_outlier_pdu(message).await?;
 	let accessor = &services.state_accessor;
 	assert!(!accessor.user_can_see_event(reader, &event).await);
+	// A count with a different accepted event, or no row, cannot place an outlier.
+	for count in [PduCount::Normal(1), PduCount::Normal(3)] {
+		assert!(
+			!accessor
+				.user_can_see_event_at(reader, &event, Some(count))
+				.await
+		);
+	}
 	assert!(
 		!accessor
 			.try_user_can_see_event(reader, &event)
@@ -192,6 +200,22 @@ async fn pending_messages_do_not_inherit_public_visibility() -> Result {
 			.try_user_can_see_event(reader, &event)
 			.await?
 	);
+	// A checked position is evidence for this one read only. A damaged
+	// index remains an error even when the caller can name the exact row.
+	let at = Some(PduCount::Backfilled(-1));
+	services.db["eventid_pduid"].insert(message.as_bytes(), [0xFF_u8]);
+	assert!(
+		!accessor
+			.user_can_see_event_at(reader, &event, at)
+			.await
+	);
+	services.db["eventid_pduid"].remove(message.as_bytes());
+	assert!(
+		accessor
+			.user_can_see_event_at(reader, &event, at)
+			.await
+	);
+	assert!(!accessor.user_can_see_event(reader, &event).await);
 	Ok(())
 }
 

@@ -56,6 +56,8 @@ A failed attempt leaves the gap. A valid rejoin can still succeed. The verified 
 
 A [soft failure](https://spec.matrix.org/v1.19/server-server-api/#soft-failure) has a stored snapshot for later state calculations. The [sticky-event test](../src/main/tests/sticky_events.rs) currently expects a successful client read with sticky metadata removed before the candidate is accepted. Review that behavior separately from the [MSC4354](https://github.com/matrix-org/matrix-spec-proposals/pull/4354) requirement to re-evaluate live candidates after authorization changes. Preserve re-evaluation and test the transition to normal delivery.
 
+For [thread summaries](TESTING.md#recovering-a-thread-reply-without-a-reverse-index), verify both room identity and the precise accepted row on a missing reverse index. A broken index, a missing position or a different event cannot supply that evidence. The relation walk still applies history visibility and ignored-user rules. Review both the sender's private copy and the public copy before production use.
+
 ### Retrying missing history
 
 A stored outlier proves neither placement nor completeness of its ancestors. [Retry from the new tip](ARCHITECTURE.md#retrying-an-incomplete-predecessor-chain) at most once per walk, within the fetcher's peer-attempt limits. A malformed canonical value in a strict room invalidates that reply before any entry is submitted for admission. This gives no authority to another event citing it. A later successful response still passes the normal checks.

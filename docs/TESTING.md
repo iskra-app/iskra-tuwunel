@@ -637,3 +637,23 @@ Use the [integration command](#persistent-identifiers) with `--test federation_m
 On macOS at `d22646c75` the [storage commands](#persistent-identifiers) with `rooms::event_handler::state_at_incoming::` added to the service filters and `--test federation_membership_refusal` added to the integration list passed 41 service tests and 20 tests across 15 HTTP targets. After interrupting the first link under high memory pressure, the HTTP targets ran in six smaller groups with one build job. Checking the append and federation benches also passed. After simplifying the mapping decoder, all 41 service tests passed again. The error cases now check that bad data and a read-only allocation failure remain distinct from a missing row.
 
 Running the same library command without filters returned 1,268 passes and six failures with default features disabled. Five push fixtures configure SMTP and require `--features email`. The [thread summary test](../src/service/rooms/threads/tests/redact.rs) also caught a regression in the visibility of an accepted reply when its reverse index is missing. The sender correctly lost the summary, but a second reader in a world-readable room lost it too.
+
+### Recovering a thread reply without a reverse index
+
+A [thread summary](https://spec.matrix.org/v1.19/client-server-api/#threads) can name the newest visible, unignored reply. [Synapse](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/handlers/relations.py#L360-L425) selects the latest reply per reader. How a server proves local placement depends on storage.
+
+In the [combined run](#combined-storage-and-membership-checks) the [existing test](../src/service/rooms/threads/tests/redact.rs) failed when a timeline row remained but the reverse mapping for its reply was removed. A second member lost a public summary. The sender must still lose that summary because the private fields cannot be safely reloaded. Leave both assertions in place. The additional tests cover a foreign room in both paths and [absent, damaged and mismatched positions](../src/service/rooms/state_accessor/user_can/tests.rs). Direct reads by ID must remain denied without the reverse mapping or recorded snapshot, even after a successful read from the thread.
+
+```sh
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 nice -n 10 cargo +stable test --locked --no-default-features -p tuwunel_service \
+  --config 'profile.test.package.tuwunel_service.debug=0' --lib --jobs 1 -- \
+  rooms::threads:: rooms::pdu_metadata:: rooms::state_accessor::user_can:: --test-threads=2
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1 nice -n 10 cargo +stable test --locked --no-default-features -p tuwunel \
+  --config 'profile.test.package.tuwunel_service.debug=0' --config 'profile.test.package.tuwunel_api_client.debug=0' --jobs 1 \
+  --test raw_thread_bundle --test threads_ignored_replies --test thread_root_receipt \
+  --test sync_history_visibility --test peek_events_visibility --test sync_state_after_corruption
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 nice -n 10 cargo +stable test --locked --no-default-features --features email -p tuwunel_service \
+  --config 'profile.test.package.tuwunel_service.debug=0' --lib --jobs 1 -- --test-threads=2
+```
+
+On macOS all 49 focused service tests and all 1,275 service tests with `email` passed. This includes the five push fixtures that require SMTP configuration. The three HTTP thread targets passed. The bench compilation check, nightly workspace formatting and stable Clippy on the five packages and 21 integration targets passed after rescheduling the checks around another build. Cargo still reports its manifest warnings about nightly lint configuration.
