@@ -736,6 +736,44 @@ pub async fn get_latest_educount(&self, server_name: &ServerName) -> u64 {
 		.unwrap_or(0)
 }
 
+/// Give the peer that accepted a join a chance to process the initial
+/// device update alongside the join, before the next client sync. Selection
+/// advances the cursor before sending. The active rows survive until ACK.
+/// A busy or unreachable peer keeps the ordinary asynchronous retry path.
+#[implement(Data)]
+pub(crate) async fn wait_for_join_update(&self, server: &ServerName, position: u64) {
+	let wait = self.drain_edu_window(server, position);
+	tokio::time::timeout(Duration::from_millis(250), wait)
+		.await
+		.ok();
+}
+
+#[implement(Data)]
+async fn drain_edu_window(&self, server: &ServerName, position: u64) {
+	let prefix = Destination::Federation(server.to_owned()).get_prefix();
+	let active = &self.servercurrentevent_data;
+
+	loop {
+		// Arm the one-shot watch (including cancellation cleanup) before
+		// either read. The ACK may arrive between them.
+		let mut change = pin!(active.watch_raw_prefix_once(&prefix));
+		if futures::poll!(change.as_mut()).is_ready() {
+			continue;
+		}
+
+		if self.get_latest_educount(server).await >= position
+			&& pin!(active.raw_keys_prefix(&prefix))
+				.next()
+				.await
+				.is_none()
+		{
+			return;
+		}
+
+		change.await;
+	}
+}
+
 impl SendingEvent {
 	/// Return bytes written verbatim as the queue row value.
 	///

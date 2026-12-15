@@ -1,3 +1,4 @@
+mod device_join;
 mod login_token;
 
 use std::{collections::BTreeMap, iter::once, sync::Arc, time::Duration};

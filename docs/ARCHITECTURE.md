@@ -49,6 +49,14 @@ The [shared sync code](../src/api/client/sync/mod.rs) combines two sources. In j
 
 Classic sync already collects departures in its room pass. [Sliding Sync](../src/api/client/sync/v5/extensions/e2ee.rs) also serves clients that request E2EE without subscribing to any rooms. To avoid a scan of all retained leaves on each poll, the connection holds a [watch](../src/service/sync/watch.rs) on the user's existing departure index and the position it covers. Registration precedes the sample of the next batch. A concurrent write therefore also invalidates the following pass. Only an unchanged watch at the requested position permits skipping the scan. Retries from an older position, closed watches and restarts fall back to the index. The watch stays in memory and leaves the persisted connection bytes unchanged.
 
+### Device tracking on first contact
+
+The [join service](../src/service/membership/join.rs) asks [users](../src/service/users/keys.rs) to check device subscriptions after either join path has released its room locks. Start with the participating remote servers in the joined room. Remove those already present in an eligible room the user joined earlier. A single remaining candidate takes an indexed lookup per earlier room. With multiple candidates, stream the other room's servers once. This bounds temporary storage by the current room's server count and avoids scanning the entire room list of a large peer. The join position orders two joins that have both committed before either notification runs.
+
+The first new subscription advances the existing per-user stream once using a current device. [The federation sender](../src/service/sending/sender/select/device_changes.rs) can still coalesce updates. Existing subscribers, local clients and interested appservices can also observe this update. Each new peer can read the initial device inventory separately. No version or message is allocated per device. A repeat join or a room with only existing subscribers requires no change record. Device creation still covers a user who joins before registering their first device.
+
+On a remote join only, [the sending service](../src/service/sending/data.rs) waits up to 250 ms for the server that accepted the join. It observes the selection cursor and active transaction rows. The cursor alone advances before delivery. This gives the peer time to observe the device change with the membership change. A late or overlapping sync can still report the same user twice. The bounded wait holds no room or device lock. Delivery to other servers and all retries remain asynchronous.
+
 ## Operational boundaries
 
 - Native credentials, UIA, external identity providers, the native OAuth issuer and MAS provisioning have different token and session owners. Configuration determines which flows discovery advertises. [Authentication guide](authentication.md) · [Feature discovery](../src/api/client/versions.rs)

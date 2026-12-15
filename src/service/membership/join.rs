@@ -170,9 +170,9 @@ pub async fn join<'a>(
 		return Err!(Request(Forbidden("You are banned from the room.")));
 	}
 
-	match federation_lock {
-		| Some(federation_lock) if !self.is_local_join(room_id, &servers).await =>
-			self.join_remote(
+	let joined_via: Option<OwnedServerName> = match federation_lock {
+		| Some(federation_lock) if !self.is_local_join(room_id, &servers).await => self
+			.join_remote(
 				sender_user,
 				room_id,
 				reason,
@@ -182,13 +182,30 @@ pub async fn join<'a>(
 				extra_content,
 			)
 			.boxed() // cold arm: remote join
-			.await?,
+			.await?
+			.into(),
 		| federation_lock => {
 			drop(federation_lock);
 			self.join_local(sender_user, room_id, reason, &servers, state_lock, extra_content)
 				.debug_boxed() // size firewall
 				.await?;
+			None
 		},
+	};
+
+	// Both join paths have published membership and released the room locks.
+	let update = self
+		.services
+		.users
+		.notify_device_join(sender_user, room_id)
+		.await;
+
+	if let (Some(server), Some(count)) = (joined_via, update) {
+		self.services
+			.sending
+			.db
+			.wait_for_join_update(&server, count)
+			.await;
 	}
 
 	Ok(())
@@ -347,7 +364,7 @@ async fn join_remote(
 	_federation_lock: RoomMutexGuard,
 	state_lock: RoomMutexGuard,
 	extra_content: Option<CanonicalJsonObject>,
-) -> Result {
+) -> Result<OwnedServerName> {
 	if self.no_remote_server(servers) {
 		return Err(self.serverless_refusal(room_id).await);
 	}
@@ -467,7 +484,7 @@ async fn join_remote(
 
 	info!("Set final room state for new room.");
 
-	Ok(())
+	Ok(remote_server)
 }
 
 /// The error for a join with no remote server to ask and no frontier here.

@@ -32,6 +32,12 @@ The [departure calculation](../src/service/users/device_lists.rs) checks the req
 
 The [sync paths](ARCHITECTURE.md#device-tracking-during-sync) apply the same historical membership checks. A leave or ban can replace an invitation. The server must establish that both users had joined at the previous position before reporting the other user. The live watch carries a change signal only. Clients can replay a previous position, so review the cost of rescanning long membership histories and rooms with many members. Classic sync still derives candidates from its selected rooms. Interleaved membership updates can affect the final check for another shared room, which uses the current membership index.
 
+### Joining a room with new device subscribers
+
+Only a completed local user join with a current membership record can trigger the [first-contact update](ARCHITECTURE.md#device-tracking-on-first-contact). Invite destinations and join routing hints confer no subscription. The existing per-device lock orders the announcement against deletion. The sender applies the configured device-name visibility and loads public identity keys only. The optional encrypted-room restriction applies both to the new room and to previous subscriptions.
+
+Review the cost of first contact for users who share many rooms and the ordering of joins, departures, device removal and retries before production. Membership and device publication use separate writes. A crash between them can leave the peer dependent on a later update or initial query. State replays can also move join positions and cause extra updates.
+
 ### Reading an archived room
 
 For [filtered timelines](ARCHITECTURE.md#filtered-archived-timelines), select the start of legacy state within the authorized window. The departure still bounds the timeline, its pagination cursor and the end-state lookup. The archive retains its special checks for forgotten rooms and users who never joined. A filtered page can be empty, so test its cursor against later messages as well as checking both forms of state. Review these visibility boundaries before deployment.

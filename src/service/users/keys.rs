@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, mem, ops::Deref, sync::Arc};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	mem,
+	ops::Deref,
+	sync::Arc,
+};
 
 use futures::{
 	Stream, StreamExt, TryFutureExt, TryStreamExt,
@@ -1188,11 +1193,134 @@ fn keys_changed_user_or_room<'a>(
 		.map(|((_, count), user_id): KeyVal<'_>| (user_id, count))
 }
 
+/// Start device tracking when a local user's join adds a subscriber.
+///
+/// One real device suffices to announce the stream. Peers fetch the initial
+/// list separately. Record the change through the usual ordered channel, so
+/// the next delta can refer to it on every subscribed server.
+#[implement(super::Service)]
+#[async_noinline]
+pub(crate) async fn notify_device_join<'a>(
+	&'a self,
+	user: &'a UserId,
+	room: &'a RoomId,
+) -> Option<u64> {
+	if !self.services.config.federation.enable
+		|| !self.services.globals.user_is_local(user)
+		|| !self.has_new_device_subscriber(user, room).await
+	{
+		return None;
+	}
+
+	let device = std::pin::pin!(self.all_device_ids(user))
+		.next()
+		.await?
+		.to_owned();
+
+	// Removal takes the same lock. Never re-announce a device after its
+	// deletion, even if it disappeared between the prefix read and this lock.
+	let _guard = self.lock_device(user, &device).await;
+	if !self.device_exists(user, &device).await
+		|| !self
+			.services
+			.state_cache
+			.is_joined(user, room)
+			.await
+	{
+		return None;
+	}
+
+	Some(
+		self.record_device_key_update(user, DeviceListChange::Device(&device))
+			.await,
+	)
+}
+
+#[implement(super::Service)]
+async fn has_new_device_subscriber(&self, user: &UserId, room: &RoomId) -> bool {
+	let cache = &self.services.state_cache;
+	let Ok(joined) = cache.get_joined_count(room, user).await else {
+		return false;
+	};
+
+	if !self.device_list_room(room).await {
+		return false;
+	}
+
+	// Visit only the user's other rooms, even for a peer resident in many
+	// thousands of rooms here. Stop as soon as every peer is accounted for.
+	let mut peers: BTreeSet<_> = cache
+		.remote_room_servers(room)
+		.map(ToOwned::to_owned)
+		.collect()
+		.await;
+
+	let earlier = cache
+		.rooms_joined(user)
+		.ready_filter(|other| *other != room);
+	pin_mut!(earlier);
+	while !peers.is_empty() {
+		let Some(other) = earlier.next().await else {
+			return true;
+		};
+
+		// Two concurrent first joins must not each treat the other as
+		// an existing subscription. Only an earlier join can qualify.
+		if !cache
+			.get_joined_count(other, user)
+			.await
+			.is_ok_and(|at| at < joined)
+			|| !self.device_list_room(other).await
+		{
+			continue;
+		}
+
+		if let Some(peer) = peers.first().filter(|_| peers.len() == 1) {
+			if cache.server_in_room(peer, other).await {
+				return false;
+			}
+		} else {
+			cache
+				.remote_room_servers(other)
+				.ready_for_each(|peer| {
+					peers.remove(peer);
+				})
+				.await;
+		}
+	}
+
+	false
+}
+
+#[implement(super::Service)]
+async fn device_list_room(&self, room: &RoomId) -> bool {
+	!self
+		.services
+		.config
+		.encryption
+		.device_key_update_encrypted_rooms_only
+		|| self
+			.services
+			.state_accessor
+			.is_encrypted_room(room)
+			.await
+}
+
 /// Records a device-list change for a user and pushes it to interested peers.
 ///
 /// The change is durable before any peer is contacted, and the unbounded sender
 /// channels refuse only once closed, so a refused flush is a shutdown race
 /// rather than a fault.
+#[implement(super::Service)]
+pub async fn mark_device_key_update<'a>(
+	&'a self,
+	user_id: &'a UserId,
+	change: DeviceListChange<&'a DeviceId>,
+) {
+	self.record_device_key_update(user_id, change)
+		.await;
+}
+
 #[implement(super::Service)]
 // cross-crate codegen firewall, size firewall
 #[async_noinline]
@@ -1202,26 +1330,11 @@ fn keys_changed_user_or_room<'a>(
 	skip_all,
 	fields(%user_id),
 )]
-pub async fn mark_device_key_update<'a>(
+async fn record_device_key_update<'a>(
 	&'a self,
 	user_id: &'a UserId,
 	change: DeviceListChange<&'a DeviceId>,
-) {
-	let update_all_rooms = !self
-		.services
-		.config
-		.encryption
-		.device_key_update_encrypted_rooms_only;
-
-	let all_or_is_encrypted = async |room_id: &RoomId| {
-		update_all_rooms
-			|| self
-				.services
-				.state_accessor
-				.is_encrypted_room(room_id)
-				.await
-	};
-
+) -> u64 {
 	let local = self.services.globals.user_is_local(user_id);
 	let guard = local
 		.then_async(async || self.device_list_mutex.lock(user_id).await)
@@ -1267,7 +1380,7 @@ pub async fn mark_device_key_update<'a>(
 	self.services
 		.state_cache
 		.rooms_joined(user_id)
-		.filter(|room_id| all_or_is_encrypted(*room_id))
+		.filter(|room_id| self.device_list_room(room_id))
 		.ready_for_each(|room_id| {
 			let room_key = (room_id, *count);
 			self.db
@@ -1286,10 +1399,11 @@ pub async fn mark_device_key_update<'a>(
 		.ok();
 
 	// Retire this change before discovering and waking federation peers.
+	let position = *count;
 	drop(count);
 
 	if !local {
-		return;
+		return position;
 	}
 
 	// device_list_update EDUs reach remote servers only on a sender flush.
@@ -1297,7 +1411,7 @@ pub async fn mark_device_key_update<'a>(
 		.services
 		.state_cache
 		.rooms_joined(user_id)
-		.filter(|room_id| all_or_is_encrypted(*room_id))
+		.filter(|room_id| self.device_list_room(room_id))
 		.map(ToOwned::to_owned)
 		.broad_then(async |room_id: OwnedRoomId| {
 			self.services
@@ -1320,6 +1434,8 @@ pub async fn mark_device_key_update<'a>(
 		.await
 		.inspect_err(|e| debug_warn!(%e, "device list flush refused"))
 		.ok();
+
+	position
 }
 
 /// Reads the mutation recorded for a local device-list notification.

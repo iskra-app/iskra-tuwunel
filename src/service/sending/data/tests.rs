@@ -1,11 +1,55 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+	pin::pin,
+	sync::atomic::{AtomicUsize, Ordering},
+	time::Duration,
+};
 
 use futures::{StreamExt, future::ready};
-use ruma::ServerName;
+use ruma::{ServerName, server_name};
+use tokio::time::timeout;
 use tuwunel_core::{Error, Result, config::Figment, itertools::Itertools, utils::TryReadyExt};
 
 use super::{Data, Key, copied_key, queued_destinations};
-use crate::{sending::Destination, test_utils::fixture};
+use crate::{
+	sending::{Destination, EduBuf},
+	test_utils::fixture,
+};
+
+#[tokio::test]
+async fn selection_alone_does_not_finish_a_join_update() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let data = &fixture.services.sending.db;
+	let server = server_name!("first.test");
+	let other = server_name!("first.test.example");
+	let payload = [EduBuf::from_slice(b"{}")];
+	let _unrelated = data
+		.persist_active_edus(other, &payload)
+		.collect::<Vec<_>>();
+	let position = 7;
+	let mut waiting = pin!(data.drain_edu_window(server, position));
+	assert!(futures::poll!(waiting.as_mut()).is_pending());
+	let keys: Vec<_> = data
+		.persist_active_edus(server, &payload)
+		.collect();
+	data.set_latest_educount(server, position);
+	assert!(futures::poll!(waiting.as_mut()).is_pending());
+
+	// A bounded wait can expire without consuming the pending delivery.
+	data.wait_for_join_update(server, position).await;
+	assert!(futures::poll!(waiting.as_mut()).is_pending());
+	data.delete_active_requests(&keys);
+	timeout(Duration::from_secs(3), waiting)
+		.await
+		.expect("acknowledging the active update wakes the join");
+	timeout(Duration::from_secs(3), data.drain_edu_window(server, position))
+		.await
+		.expect("an earlier acknowledgement needs no further write");
+
+	Ok(())
+}
 
 #[derive(Default)]
 struct Counts {

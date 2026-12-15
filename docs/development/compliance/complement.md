@@ -4,10 +4,10 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 
 ## Counts
 
-- Test groups: 229. Passing: **88.6%**
-  - ✅ `pass`: 203
+- Test groups: 229. Passing: **89.1%**
+  - ✅ `pass`: 204
   - 🟨 `some`: 6
-  - 🟥 `fail`: 20
+  - 🟥 `fail`: 19
   - ⬛ `skip`: 0
 
 - Subtests: 640. Passing: **85.3%**
@@ -49,7 +49,7 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | – | `DemotingUsersViaUsersDefault` |
 | ✅ | 10/0/0 | `DeviceListUpdates` |
 | ✅ | 2/0/0 | `DeviceListsUpdateOverFederation` |
-| 🟥 | – | `DeviceListsUpdateOverFederationOnRoomJoin` |
+| ✅ | – | `DeviceListsUpdateOverFederationOnRoomJoin` |
 | ✅ | 7/0/0 | `DeviceManagement` |
 | ✅ | – | `DisplayNameUpdate` |
 | ✅ | 3/0/0 | `E2EKeyBackupReplaceRoomKeyRules` |
