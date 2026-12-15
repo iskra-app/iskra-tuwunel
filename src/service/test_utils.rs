@@ -606,12 +606,14 @@ pub(crate) async fn compress_state(
 	let shortstatekey = services
 		.short
 		.get_or_create_shortstatekey(event_type, state_key)
-		.await;
+		.await
+		.expect("short state key");
 
 	services
 		.state_compressor
 		.compress_state_event(shortstatekey, event_id)
 		.await
+		.expect("short event ID")
 }
 
 /// Creates a user with one device for each ID given.
@@ -810,7 +812,7 @@ pub(crate) async fn invite_only(
 	let _short_id = services
 		.short
 		.get_or_create_shortroomid(room)
-		.await;
+		.await?;
 
 	let create = RoomCreateEventContent {
 		room_version: RoomVersionId::V11,

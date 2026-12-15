@@ -15,14 +15,14 @@ use serde::Deserialize;
 use tuwunel_core::{
 	Err, Result, err, implement,
 	result::NotFound,
-	utils,
 	utils::{
 		IterStream, MutexMap,
 		hash::sha256::Digest,
 		stream::{ReadyExt, WidebandExt},
+		u64_from_u8,
 	},
 };
-use tuwunel_database::{Deserialized, Get, Map, Qry, Txn};
+use tuwunel_database::{Deserialized, Get, Handle, Map, Qry, Txn};
 use tuwunel_matrix::StateKey;
 /// Numeric identifier types shared with Matrix data structures.
 ///
@@ -86,28 +86,42 @@ impl crate::Service for Service {
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
 }
 
-/// Resolves an event ID to its compact identifier, allocating after an unsuccessful lookup.
+/// Resolves an event ID to its compact identifier, allocating only when its mapping is missing.
 ///
 /// New allocations publish the forward and reverse mappings in one transaction. Concurrent callers
 /// for the same event converge on one identifier.
+///
+/// # Errors
+///
+/// Returns an error when a lookup fails other than by a missing mapping, so an unreadable row
+/// never mints a second identifier for its event.
 ///
 /// # Panics
 ///
 /// Panics when identifier dispatch or the paired mapping transaction fails.
 #[implement(Service)]
-pub async fn get_or_create_shorteventid(&self, event_id: &EventId) -> ShortEventId {
-	if let Ok(shorteventid) = self.get_shorteventid(event_id).await {
-		return shorteventid;
+pub async fn get_or_create_shorteventid(&self, event_id: &EventId) -> Result<ShortEventId> {
+	if let Some(shorteventid) = self
+		.get_shorteventid(event_id)
+		.map(NotFound::present)
+		.await?
+	{
+		return Ok(shorteventid);
 	}
 
 	self.create_shorteventid(event_id).await
 }
 
-/// Resolves each event ID to its short ID, allocating after unsuccessful lookups.
+/// Resolves each event ID to its short ID, allocating only for missing mappings.
 ///
-/// Allocation runs ahead of consumer demand, so a caller that stops early
-/// still allocates for the events already buffered. Today's callers drain the
-/// stream in full.
+/// Allocation runs ahead of consumer demand, so buffered allocations can
+/// complete even when the caller stops early, at its first error included, and
+/// later lookups reuse those identifiers.
+///
+/// # Errors
+///
+/// Yields an error for an event whose lookup fails other than by a missing mapping, so a failed
+/// read never mints a second identifier for its event.
 ///
 /// # Panics
 ///
@@ -117,7 +131,7 @@ pub async fn get_or_create_shorteventid(&self, event_id: &EventId) -> ShortEvent
 pub fn multi_get_or_create_shorteventid<'a, I>(
 	&'a self,
 	event_ids: I,
-) -> impl Stream<Item = ShortEventId> + Send + '_
+) -> impl Stream<Item = Result<ShortEventId>> + Send + '_
 where
 	I: Iterator<Item = &'a EventId> + Clone + Send + 'a,
 {
@@ -126,18 +140,28 @@ where
 		.stream()
 		.get(&self.db.eventid_shorteventid)
 		.zip(event_ids.into_iter().stream())
-		.wide_then(async |(result, event_id)| match result {
-			| Ok(ref short) => utils::u64_from_u8(short),
-			| Err(_) => self.create_shorteventid(event_id).await,
+		.wide_then(async |(result, event_id)| match stored_shorteventid(result)? {
+			| Some(short) => Ok(short),
+			| None => self.create_shorteventid(event_id).await,
 		})
 }
 
+/// Decodes a batched mapping read, where only a missing mapping reads as `None`.
+fn stored_shorteventid(read: Result<Handle<'_>>) -> Result<Option<ShortEventId>> {
+	read.present()
+		.map(|row| row.as_deref().map(u64_from_u8))
+}
+
 #[implement(Service)]
-async fn create_shorteventid(&self, event_id: &EventId) -> ShortEventId {
+async fn create_shorteventid(&self, event_id: &EventId) -> Result<ShortEventId> {
 	let _lock = self.creating.shorteventid.lock(event_id).await;
 
-	if let Ok(shorteventid) = self.get_shorteventid(event_id).await {
-		return shorteventid;
+	if let Some(shorteventid) = self
+		.get_shorteventid(event_id)
+		.map(NotFound::present)
+		.await?
+	{
+		return Ok(shorteventid);
 	}
 
 	let short = self.services.globals.next_count();
@@ -147,7 +171,7 @@ async fn create_shorteventid(&self, event_id: &EventId) -> ShortEventId {
 	txn.insert_raw(&self.db.eventid_shorteventid, event_id, (*short).to_be_bytes());
 	txn.execute();
 
-	*short
+	Ok(*short)
 }
 
 /// Resolves an event ID to its existing compact identifier.
@@ -162,10 +186,15 @@ pub async fn get_shorteventid(&self, event_id: &EventId) -> Result<ShortEventId>
 		.deserialized()
 }
 
-/// Resolves a state event type and key, allocating an identifier after an unsuccessful lookup.
+/// Resolves a state event type and key, allocating an identifier only when its mapping is missing.
 ///
 /// New allocations publish the forward and reverse mappings in one transaction. Concurrent callers
 /// for the same pair converge on one identifier.
+///
+/// # Errors
+///
+/// Returns an error when a lookup fails other than by a missing mapping, so an unreadable row
+/// never mints a second identifier for its pair.
 ///
 /// # Panics
 ///
@@ -175,12 +204,13 @@ pub async fn get_or_create_shortstatekey(
 	&self,
 	event_type: &StateEventType,
 	state_key: &str,
-) -> ShortStateKey {
-	if let Ok(shortstatekey) = self
+) -> Result<ShortStateKey> {
+	if let Some(shortstatekey) = self
 		.get_shortstatekey(event_type, state_key)
-		.await
+		.map(NotFound::present)
+		.await?
 	{
-		return shortstatekey;
+		return Ok(shortstatekey);
 	}
 
 	self.create_shortstatekey(event_type, state_key)
@@ -192,15 +222,16 @@ async fn create_shortstatekey(
 	&self,
 	event_type: &StateEventType,
 	state_key: &str,
-) -> ShortStateKey {
+) -> Result<ShortStateKey> {
 	let owned_key = (event_type.clone(), StateKey::from_str(state_key));
 	let _lock = self.creating.shortstatekey.lock(&owned_key).await;
 
-	if let Ok(shortstatekey) = self
+	if let Some(shortstatekey) = self
 		.get_shortstatekey(event_type, state_key)
-		.await
+		.map(NotFound::present)
+		.await?
 	{
-		return shortstatekey;
+		return Ok(shortstatekey);
 	}
 
 	let key = (event_type, state_key);
@@ -211,7 +242,7 @@ async fn create_shortstatekey(
 	txn.put(&self.db.statekey_shortstatekey, key, *shortstatekey);
 	txn.execute();
 
-	*shortstatekey
+	Ok(*shortstatekey)
 }
 
 /// Resolves a state event type and key to its existing compact identifier.
@@ -435,31 +466,44 @@ pub fn iter_shortroomids(&self) -> impl Stream<Item = (&RoomId, ShortRoomId)> + 
 		.ready_filter_map(Result::ok)
 }
 
-/// Resolves a room ID to its compact identifier, allocating after an unsuccessful lookup.
+/// Resolves a room ID to its compact identifier, allocating only when its mapping is missing.
 ///
 /// Room mappings are stored only in the forward direction. Concurrent callers for the same room
 /// converge on one identifier.
+///
+/// # Errors
+///
+/// Returns an error when a lookup fails other than by a missing mapping, so an unreadable row
+/// never mints a second identifier for its room.
 ///
 /// # Panics
 ///
 /// Panics when identifier dispatch or storing the forward mapping fails.
 #[implement(Service)]
-pub async fn get_or_create_shortroomid(&self, room_id: &RoomId) -> ShortRoomId {
-	if let Ok(shortroomid) = self.get_shortroomid(room_id).await {
-		return shortroomid;
+pub async fn get_or_create_shortroomid(&self, room_id: &RoomId) -> Result<ShortRoomId> {
+	if let Some(shortroomid) = self
+		.get_shortroomid(room_id)
+		.map(NotFound::present)
+		.await?
+	{
+		return Ok(shortroomid);
 	}
 
 	self.create_shortroomid(room_id).await
 }
 
 #[implement(Service)]
-async fn create_shortroomid(&self, room_id: &RoomId) -> ShortRoomId {
+async fn create_shortroomid(&self, room_id: &RoomId) -> Result<ShortRoomId> {
 	const BUFSIZE: usize = size_of::<ShortRoomId>();
 
 	let _lock = self.creating.shortroomid.lock(room_id).await;
 
-	if let Ok(shortroomid) = self.get_shortroomid(room_id).await {
-		return shortroomid;
+	if let Some(shortroomid) = self
+		.get_shortroomid(room_id)
+		.map(NotFound::present)
+		.await?
+	{
+		return Ok(shortroomid);
 	}
 
 	let short = self.services.globals.next_count();
@@ -470,7 +514,7 @@ async fn create_shortroomid(&self, room_id: &RoomId) -> ShortRoomId {
 		.roomid_shortroomid
 		.raw_aput::<BUFSIZE, _, _>(room_id, *short);
 
-	*short
+	Ok(*short)
 }
 
 /// Deletes the compact identifier mapping for a room.

@@ -61,3 +61,7 @@ A [soft failure](https://spec.matrix.org/v1.19/server-server-api/#soft-failure) 
 A stored outlier proves neither placement nor completeness of its ancestors. [Retry from the new tip](ARCHITECTURE.md#retrying-an-incomplete-predecessor-chain) at most once per walk, within the fetcher's peer-attempt limits. A malformed canonical value in a strict room invalidates that reply before any entry is submitted for admission. This gives no authority to another event citing it. A later successful response still passes the normal checks.
 
 The ten-event limit and corresponding byte bound based on the [PDU maximum](../src/matrix/pdu.rs) apply to the re-encoded array handed to the handler. Transport and Ruma already received and decoded the outer response by then. Review peak memory at both layers, retries under repeated delivery and the effect of withholding a mixed reply before deploying.
+
+### Identity of stored records
+
+An error reading an allocated number must stop allocation for that identity. Replacing a forward mapping can disconnect existing reverse, state and timeline entries. The [storage regression](TESTING.md#persistent-identifiers) verifies retention and recovery of the original mappings. Keep backups together with their signing identity and media. Never clear the counter or individual mappings to recover startup. The checks cannot detect a missing row that once existed or a wrong value with a valid encoding. They do not reconcile prior inconsistent records.

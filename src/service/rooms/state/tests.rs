@@ -193,7 +193,7 @@ async fn seed(services: &Services) -> Result {
 	services
 		.short
 		.get_or_create_shortstatekey(&StateEventType::RoomName, "")
-		.await;
+		.await?;
 
 	let create = store(services, &StateEventType::RoomCreate, create_id, &create_content).await?;
 	let join_rules =
@@ -221,7 +221,7 @@ async fn seed(services: &Services) -> Result {
 	let shorteventid = services
 		.short
 		.get_or_create_shorteventid(unmapped())
-		.await;
+		.await?;
 
 	services.db["shorteventid_eventid"].del(shorteventid);
 

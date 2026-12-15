@@ -130,7 +130,7 @@ async fn a_first_remote_join_commits_its_replay_and_state_in_its_write() -> Resu
 	let shorteventid = services
 		.short
 		.get_or_create_shorteventid(&alice_join_id)
-		.await;
+		.await?;
 
 	let local = services.globals.server_name();
 	let room_key = || KeyBuf::from_slice(room_id.as_bytes());
@@ -369,7 +369,7 @@ async fn a_joiner_the_response_names_takes_one_transition_in_her_write() -> Resu
 	services
 		.short
 		.get_or_create_shortstatekey(&StateEventType::RoomMember, alice.as_str())
-		.await;
+		.await?;
 
 	let invite_of = |[create, join, _]: &[Event; 3]| {
 		state_event(services, invited, StateEvent {

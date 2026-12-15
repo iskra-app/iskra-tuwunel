@@ -221,7 +221,7 @@ async fn verify_rejoin_history(
 				.services
 				.short
 				.get_or_create_shorteventid(&event_id)
-				.await,
+				.await?,
 		});
 	}
 

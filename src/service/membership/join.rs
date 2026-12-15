@@ -420,7 +420,7 @@ async fn join_remote(
 		.services
 		.short
 		.get_or_create_shortroomid(room_id)
-		.await;
+		.await?;
 
 	info!(
 		%room_id,
@@ -806,7 +806,7 @@ async fn ingest_send_join_events(
 			.services
 			.short
 			.get_or_create_shortstatekey(&kind.to_cow_str().as_ref().into(), &state_key)
-			.await;
+			.await?;
 
 		Ok((shortstatekey, event_id))
 	})
@@ -1008,8 +1008,8 @@ async fn append_remote_join<'a>(
 		.services
 		.state_compressor
 		.compress_state_events(state.iter().map(|(ssk, eid)| (ssk, eid.borrow())))
-		.collect()
-		.await;
+		.try_collect()
+		.await?;
 
 	// The first transition's parent, and the pre-join snapshot's diff base.
 	let committed = self

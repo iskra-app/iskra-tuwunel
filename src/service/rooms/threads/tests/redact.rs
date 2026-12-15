@@ -857,7 +857,7 @@ impl<'a> Room<'a> {
 
 		state.set_room_state(room, state_hash.await?, &state.mutex.lock(room).await);
 
-		Ok(Self(services, short.get_or_create_shortroomid(room).await, room))
+		Ok(Self(services, short.get_or_create_shortroomid(room).await?, room))
 	}
 
 	/// Store an event and index its relation as `append_pdu_effects` does.
@@ -999,12 +999,14 @@ async fn put_state(
 	let key = services
 		.short
 		.get_or_create_shortstatekey(&kind, "")
-		.await;
+		.await
+		.expect("short state key");
 
 	services
 		.state_compressor
 		.compress_state_event(key, event_id)
 		.await
+		.expect("short event ID")
 }
 
 fn id(name: &str) -> OwnedEventId {

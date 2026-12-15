@@ -86,3 +86,9 @@ On a remote join only, [the sending service](../src/service/sending/data.rs) wai
 - Native credentials, UIA, external identity providers, the native OAuth issuer and MAS provisioning have different token and session owners. Configuration determines which flows discovery advertises. [Authentication guide](authentication.md) · [Feature discovery](../src/api/client/versions.rs)
 - Media metadata and content may live on different stores. Database recovery and media recovery need separate verification. [Storage providers](../src/service/storage/provider) · [Backup procedures](backups.md)
 - The GitHub Actions workflows select test vectors, then Docker Bake constructs corresponding toolchain, dependencies, binary and runner images. The acceptance suites exercise external clients and peers. Cargo unit tests can exercise protocol rules without a booted homeserver. [Workflows](../.github/workflows) · [CI pipeline](development/testing/pipeline.md) · [Local testing](TESTING.md)
+
+### Persistent identifiers
+
+Room storage uses short numeric IDs so the same event, room and state key can be referenced by several indexes. [Allocation](../src/service/rooms/short/mod.rs) reads the mapping, locks the identity on a miss and looks again. Only an absent mapping on the second read permits allocation. Event and state key IDs have paired reverse mappings written in the same transaction. The batch iterator may complete other independent lookups before a caller observes an error.
+
+The [global counter](../src/service/globals/data.rs) persists the dispatched number and tracks the retirement of outstanding permits. Only an absent counter starts at zero. These numbers remain internal to the store. Matrix clients should treat [sync tokens](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv3sync) as opaque. The [upstream integration](UPSTREAM.md#identifier-storage) retains the on-disk representation, transaction boundaries and locks.

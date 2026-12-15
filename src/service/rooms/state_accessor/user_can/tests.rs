@@ -138,7 +138,7 @@ async fn pending_messages_do_not_inherit_public_visibility() -> Result {
 	let shortroomid = services
 		.short
 		.get_or_create_shortroomid(room)
-		.await;
+		.await?;
 
 	let events = [
 		(1, create, "m.room.create", "", json!({"creator": owner, "room_version": "10"})),
@@ -274,12 +274,12 @@ async fn snapshotless_event_is_judged_by_current_state() -> Result {
 	let shortroomid = services
 		.short
 		.get_or_create_shortroomid(room)
-		.await;
+		.await?;
 
 	let stateless_shortroomid = services
 		.short
 		.get_or_create_shortroomid(stateless)
-		.await;
+		.await?;
 
 	let owner_key = owner.as_str();
 	let member_key = member.as_str();
@@ -304,7 +304,7 @@ async fn snapshotless_event_is_judged_by_current_state() -> Result {
 	let shorteventid = services
 		.short
 		.get_or_create_shorteventid(unreadable)
-		.await;
+		.await?;
 
 	services.db["shorteventid_shortstatehash"].insert(&shorteventid.to_be_bytes(), [0xFF_u8]);
 
@@ -411,7 +411,7 @@ async fn history_visibility_change_is_judged_by_the_value_it_sets() -> Result {
 	let shortroomid = services
 		.short
 		.get_or_create_shortroomid(room)
-		.await;
+		.await?;
 
 	let create_content = json!({ "creator": owner, "room_version": "10" });
 	let joined = json!({ "history_visibility": "joined" });

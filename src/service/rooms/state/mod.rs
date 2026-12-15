@@ -351,7 +351,7 @@ pub(crate) async fn prepare_event_state(
 		.services
 		.short
 		.get_or_create_shorteventid(event_id)
-		.await;
+		.await?;
 
 	let state_hash = calculate_hash(state_ids_compressed.iter().map(|s| &s[..]));
 
@@ -429,29 +429,33 @@ pub(crate) fn stage_event_state(
 /// A state event replaces any entry with the same event type and state key,
 /// allocating its short IDs as needed. Any other event leaves the state
 /// unchanged.
+///
+/// # Errors
+///
+/// Returns an error when the event's or its state key's mapping cannot be read.
 #[implement(Service)]
 pub(crate) async fn compressed_state_after<Pdu: Event>(
 	&self,
 	pdu: &Pdu,
 	state: &Arc<CompressedState>,
-) -> Arc<CompressedState> {
+) -> Result<Arc<CompressedState>> {
 	let Some(state_key) = pdu.state_key() else {
-		return state.clone();
+		return Ok(state.clone());
 	};
 
 	let shorteventid = self
 		.services
 		.short
 		.get_or_create_shorteventid(pdu.event_id())
-		.await;
+		.await?;
 
 	let (applied, replaced) = self
 		.state_entry_change(pdu, shorteventid, state_key, Some(state.as_ref()))
-		.await;
+		.await?;
 
 	let state_after = replace_entry(CompressedState::clone(state), applied, replaced);
 
-	Arc::new(state_after)
+	Ok(Arc::new(state_after))
 }
 
 fn replace_entry(
@@ -478,13 +482,13 @@ async fn state_entry_change<Pdu: Event>(
 	shorteventid: ShortEventId,
 	state_key: &str,
 	full_state: Option<&CompressedState>,
-) -> (CompressedStateEvent, Option<CompressedStateEvent>) {
+) -> Result<(CompressedStateEvent, Option<CompressedStateEvent>)> {
 	let event_type: StateEventType = pdu.event_type().to_cow_str().into();
 	let shortstatekey = self
 		.services
 		.short
 		.get_or_create_shortstatekey(&event_type, state_key)
-		.await;
+		.await?;
 
 	let applied = compress_state_event(shortstatekey, shorteventid);
 
@@ -493,7 +497,7 @@ async fn state_entry_change<Pdu: Event>(
 	let replaced =
 		full_state.and_then(|full_state| full_state.range(start..=end).next().copied());
 
-	(applied, replaced)
+	Ok((applied, replaced))
 }
 
 /// Stores a snapshot under its hash as a delta from its parents, unless known.
@@ -580,7 +584,7 @@ async fn prepare_state_on(
 		.services
 		.short
 		.get_or_create_shorteventid(&pdu.event_id)
-		.await;
+		.await?;
 
 	let change = match (before, pdu.state_key()) {
 		| (Some(before), None) => Change::Kept(before),
@@ -626,7 +630,7 @@ async fn state_change(
 
 	let (new, replaces) = self
 		.state_entry_change(pdu, shorteventid, state_key, full_state)
-		.await;
+		.await?;
 
 	if let Some(before) = before
 		&& Some(new) == replaces

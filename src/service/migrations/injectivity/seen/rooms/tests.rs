@@ -702,12 +702,12 @@ async fn create_state(services: &Services, room: &RoomId) -> Result {
 	let key = services
 		.short
 		.get_or_create_shortstatekey(&kind, "")
-		.await;
+		.await?;
 
 	let entry = services
 		.state_compressor
 		.compress_state_event(key, create)
-		.await;
+		.await?;
 
 	let state = Arc::new([entry].into());
 	let shortstatehash = services

@@ -197,7 +197,7 @@ pub(crate) async fn hold(
 	let shortstatekey = services
 		.short
 		.get_or_create_shortstatekey(&event_type, &state_key)
-		.await;
+		.await?;
 
 	Ok((shortstatekey, event.event_id))
 }
@@ -223,8 +223,8 @@ async fn install(
 	let compressed: CompressedState = services
 		.state_compressor
 		.compress_state_events(events)
-		.collect()
-		.await;
+		.try_collect()
+		.await?;
 
 	drop(state);
 

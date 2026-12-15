@@ -562,3 +562,36 @@ For the cost check add `-count=3` and select only `^TestIskraRetainedLeaves$` on
 | Initial removals | 10.213 | 6.548 | 7.121 |
 
 Distinguishing removals added 3.02 ms to the warm median for 64 retained voluntary leaves with no joined rooms. This affects initial sync without inclusive history. The membership check uses the existing departure and timeline records. Measure a larger mixed workload before choosing how to batch these reads.
+
+### Persistent identifiers
+
+[Matrix sync](https://spec.matrix.org/v1.19/client-server-api/#get_matrixclientv3sync) defines continuation tokens at the API boundary. The representation and allocator are internal. [Synapse](https://github.com/element-hq/synapse/blob/aaab45681e2bfad5a7579f714db541d8745766a8/synapse/storage/util/id_generators.py#L76-L110) uses a different SQL-based approach. No equivalent failure was simulated there.
+
+In the [retention test](../src/main/tests/short_mapping_retention.rs), create three mappings in a disposable database and save their bytes. Replace each forward value with a three-byte record and clear caches. Every get-or-create must return a read error. The bytes, global count and original event reverse mapping must survive. Restoring the saved values must restore the same numbers.
+
+Before [integrating the four upstream commits](UPSTREAM.md#identifier-storage) the test failed on the fork at `774e21f04`. All three original rows were overwritten. The earlier API returned a number directly, so the control ignored that return value, compared the bytes first and did not assert a returned error. The test passed with the fallible API. The [duplicate allocation test](../src/main/tests/short_id_allocation.rs) also passed. Reproduce the integration from the merge with `14499a865` as its second parent.
+
+```sh
+git log --first-parent --merges --format='%H %P' | awk '$3 == "14499a865fe8d71a0b245590a7dbfcf42f4d94ed" {print $1; exit}'
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 nice -n 10 cargo +stable test --locked --no-default-features -p tuwunel_service \
+  --config 'profile.test.package.tuwunel_service.debug=0' --lib --jobs 1 -- globals:: rooms::short:: rooms::auth_chain:: rooms::timeline::rejoin:: rooms::state_accessor::user_can:: --test-threads=2
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1 nice -n 10 cargo +stable test --locked --no-default-features -p tuwunel \
+  --config 'profile.test.package.tuwunel_service.debug=0' --config 'profile.test.package.tuwunel_api_client.debug=0' --jobs 1 \
+  --test auth_chain_distinct --test migration_forbidden_names --test receipt_replay --test server_user_identity \
+  --test short_id_allocation --test short_mapping_retention --test state_local_build --test sync_v5_knock_timeline \
+  --test hierarchy_depth_first --test hierarchy_cache_authority --test hierarchy_room_type \
+  --test federation_prev_event_room --test federation_rejected_prev --test sync_left_foreign_count
+nice -n 12 cargo +stable check --locked --no-default-features -p tuwunel --jobs 1 --profile test \
+  --config 'profile.test.package.tuwunel_service.debug=0' --config 'profile.test.package.tuwunel_api_client.debug=0' --bench append --bench federation
+nice -n 12 cargo +stable clippy --locked --no-default-features --no-deps --jobs 1 --profile test \
+  --config 'profile.test.package.tuwunel_service.debug=0' --config 'profile.test.package.tuwunel_api_client.debug=0' -p tuwunel_service -p tuwunel_admin -p tuwunel_api_client -p tuwunel_api_admin --tests
+nice -n 12 cargo +stable clippy --locked --no-default-features --no-deps --jobs 1 --profile test \
+  --config 'profile.test.package.tuwunel_service.debug=0' --config 'profile.test.package.tuwunel_api_client.debug=0' -p tuwunel \
+  --test auth_chain_distinct --test migration_forbidden_names --test receipt_replay --test server_user_identity \
+  --test short_id_allocation --test short_mapping_retention --test state_local_build --test sync_v5_knock_timeline \
+  --test hierarchy_depth_first --test hierarchy_cache_authority --test hierarchy_room_type \
+  --test federation_prev_event_room --test federation_rejected_prev --test sync_left_foreign_count
+cargo +nightly fmt --all -- --check
+```
+
+The macOS integration check passed both `short_id_allocation` and `short_mapping_retention` in isolation, all 29 selected service tests and nightly workspace formatting. The service run includes the tests for a read failure under the allocation lock, the global counter, rejoin placement and event visibility. The initial wider run was interrupted at link time under high system load. The longer command above includes the two isolated targets and the remaining integration checks for the combined storage changes. The bench command checks compilation only.

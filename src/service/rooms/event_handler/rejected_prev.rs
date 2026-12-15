@@ -129,7 +129,7 @@ pub(super) async fn state_after_rejection(
 		.await?;
 	let view = accessor
 		.state_after_event_interned(hash, &pdu)
-		.await;
+		.await?;
 
 	let state = view.apply_to_short_state(state);
 	let create = self
