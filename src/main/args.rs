@@ -328,7 +328,9 @@ fn histogram_buckets_parser() -> RangedU64ValueParser<usize> {
 #[implement(Args)]
 #[must_use]
 pub fn default_test(name: &[&str]) -> Self {
-	Self::default()
+	// The process arguments belong to libtest or Criterion. Keep clap's
+	// server defaults without interpreting their filters and switches.
+	Self::parse_from(["tuwunel"])
 		.with_tests(name)
 		.with_option("server_name=\"localhost\"")
 		.with_database_path(&test_database_root().join(random_string(32)))
@@ -401,8 +403,7 @@ fn test_database_root() -> PathBuf { temp_dir().join("tuwunel") }
 
 /// Returns these arguments with more test harnesses appended.
 ///
-/// Appends rather than replaces, because the arguments a process was launched
-/// with may already name one.
+/// Preserve any harnesses already selected.
 #[implement(Args)]
 #[must_use]
 fn with_tests(mut self, names: &[&str]) -> Self {
@@ -535,6 +536,24 @@ mod tests {
 	use tuwunel_core::utils::sys::command_without_env_prefixes;
 
 	use super::{Args, Config, Figment, Parser, RESTORE_KEY, Result, update};
+
+	#[test]
+	fn server_ignores_runner_arguments() {
+		const CHILD: &str = "TEST_SERVER_ARGS_CHILD";
+		if var_os(CHILD).is_some() {
+			let args = Args::default_test(&["fresh", "cleanup"]);
+			assert_eq!(args.test, ["fresh", "cleanup"]);
+			return;
+		}
+
+		let output = environment_command()
+			.args(["--exact", "args::tests::server_ignores_runner_arguments", "--test-threads=1"])
+			.env(CHILD, "1")
+			.output()
+			.expect("filtered runner started");
+		assert!(output.status.success(), "filtered runner failed: {}", output.status);
+		assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+	}
 
 	#[test]
 	fn environment_cli_precedence_and_configured_array_adjoin() {

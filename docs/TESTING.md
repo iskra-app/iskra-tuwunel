@@ -789,3 +789,16 @@ On macOS, the [user service run](#concurrent-uploads-and-claims) passed 66 tests
 ```
 
 Stable Clippy ran on the service and client tests and these eight HTTP targets with the same package profile settings, `--profile test --locked --no-default-features --no-deps` and one build job. Nightly workspace formatting passed.
+
+### Selecting a single native HTTP case
+
+At `122873d72`, [the test server](../src/main/args.rs) tried to parse both the test name and libtest's `--ignored` flag as server options and exited with status 2. Test and Criterion fixtures now build default arguments independently of their runner. The normal server still parses the process arguments.
+
+```sh
+TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1 nice -n 10 cargo +stable test --locked \
+  --no-default-features -p tuwunel --config 'profile.test.package.tuwunel_service.debug=0' \
+  --config 'profile.test.package.tuwunel_api_client.debug=0' --jobs 1 --test key_upload_retries \
+  -- a_damaged_pool_does_not_consume_a_fallback_key --exact --test-threads=1
+```
+
+The command selected and passed exactly one test on macOS. Replacing the target and filter with `--lib -- args::tests:: --test-threads=1` passed 21 tests, including a subprocess checking the filter handling.
