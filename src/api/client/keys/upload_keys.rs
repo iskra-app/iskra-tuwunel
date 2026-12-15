@@ -59,12 +59,9 @@ async fn store_device_keys(
 	sender_device: &DeviceId,
 	device_keys: &Raw<DeviceKeys>,
 ) -> Result {
-	let new_keys = device_keys.deserialize().map_err(|e| {
-		err!(Request(BadJson(debug_warn!(
-			?device_keys,
-			"Invalid device keys JSON uploaded by client: {e}"
-		))))
-	})?;
+	let new_keys = device_keys
+		.deserialize()
+		.map_err(|_| err!(Request(BadJson(debug_warn!("Invalid device key format.")))))?;
 
 	if new_keys.user_id != sender_user {
 		return Err!(Request(Unknown(
@@ -84,25 +81,18 @@ async fn store_device_keys(
 		.users
 		.get_device_keys(sender_user, sender_device)
 		.await
-		.optional()
+		.present()
 		.and_then(|existing| {
 			existing
 				.map(|keys| keys.deserialize().map_err(Into::into))
 				.transpose()
 		})
-		.map_err(|error| {
-			err!(Database(debug_warn!("Failed to read stored device keys: {error}")))
-		})?;
+		.map_err(|_| err!(Database(debug_warn!("Failed to read stored device keys."))))?;
 
 	let unchanged = existing.is_some_and(|existing| existing.keys == new_keys.keys);
 
 	if unchanged {
-		debug!(
-			?sender_user,
-			?sender_device,
-			?device_keys,
-			"Ignoring user uploaded keys as they are an exact copy already in the database"
-		);
+		debug!("Ignoring unchanged device identity keys.");
 
 		return Ok(());
 	}

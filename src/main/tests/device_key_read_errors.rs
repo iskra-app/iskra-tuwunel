@@ -1,6 +1,13 @@
 #![cfg(test)]
 
-use std::{fs::remove_dir_all, net::TcpListener};
+use std::{
+	fs::remove_dir_all,
+	net::TcpListener,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+};
 
 use futures::future::join;
 use reqwest::{Response, StatusCode};
@@ -8,6 +15,7 @@ use serde_json::{Map, Value, json};
 use tuwunel::{Args, Runtime, Server, async_run, async_start, async_stop};
 use tuwunel_core::{
 	Result,
+	log::{Capture, capture::Data},
 	ruma::{
 		DeviceId, UserId, device_id,
 		serde::{Base64, base64::Standard},
@@ -129,6 +137,7 @@ async fn exercise(services: &Services, base: &str) -> Result {
 		"a malformed upload must not change the stored keys",
 	);
 
+	check_upload_diagnostics(&client, &replacement).await?;
 	let keyid_key = &services.db["keyid_key"];
 	let candidate = device_keys(&user_id, 8, 9, 10);
 	let mut failures = Vec::new();
@@ -153,6 +162,48 @@ async fn exercise(services: &Services, base: &str) -> Result {
 		"corrupt stored keys must return 500 and remain unchanged: {failures:?}",
 	);
 
+	Ok(())
+}
+
+/// Raw keys and serde diagnostics can both include the submitted values.
+/// Record only whether the marker occurred, including on an exact retry.
+async fn check_upload_diagnostics(client: &Client<'_>, stored: &Value) -> Result {
+	const MARKER: &str = "synthetic-field-for-key-upload-check";
+	let observed = Arc::new(AtomicBool::new(false));
+	let sink = observed.clone();
+	let capture = Capture::new(
+		&client.services.server.log.capture,
+		Some(|_: Data<'_>| true),
+		move |event: Data<'_>| {
+			if event
+				.values
+				.iter()
+				.any(|(_, text)| text.contains(MARKER))
+			{
+				sink.store(true, Ordering::Relaxed);
+			}
+		},
+	);
+	let guard = capture.start();
+	let mut keys = stored.clone();
+	keys["test.untrusted"] = json!(MARKER);
+	assert_eq!(upload(client, &keys).await?.status(), StatusCode::OK);
+	keys["algorithms"] = json!(MARKER);
+	let bad = upload(client, &keys).await?;
+	assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+	let error = bad.json::<Value>().await?;
+	let body = json!({
+		"one_time_keys": {"signed_curve25519:invalid": {"key": [MARKER]}},
+		"fallback_keys": {"signed_curve25519:invalid": {"key": [MARKER]}}
+	});
+	client.post("keys/upload", &body).await?;
+	drop(guard);
+	assert_eq!(error["errcode"], "M_BAD_JSON");
+	assert_eq!(
+		(error.to_string().contains(MARKER), observed.load(Ordering::Relaxed)),
+		(false, false),
+		"input in (client error, server logs)"
+	);
 	Ok(())
 }
 

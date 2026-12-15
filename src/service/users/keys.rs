@@ -193,7 +193,7 @@ pub async fn add_one_time_keys(
 
 	for (id, key) in uploaded {
 		let Ok(()) = self
-			.check_uploaded_key(user_id, device_id, id, key)
+			.check_uploaded_key(user_id, device_id, key)
 			.await
 		else {
 			continue;
@@ -241,7 +241,6 @@ async fn check_uploaded_key(
 	&self,
 	user_id: &UserId,
 	device_id: &DeviceId,
-	key_id: &OneTimeKeyId,
 	key: &Raw<OneTimeKey>,
 ) -> Result {
 	if !self.device_exists(user_id, device_id).await {
@@ -255,8 +254,8 @@ async fn check_uploaded_key(
 	key.deserialize()
 		.map(drop)
 		.map_err(Error::from)
-		.inspect_err(|error| {
-			debug_error!(?key_id, ?key, %error, "Invalid key JSON submitted by client, skipping.");
+		.inspect_err(|_| {
+			debug_error!("Skipping malformed one-time or fallback key.");
 		})
 }
 
@@ -350,7 +349,7 @@ async fn fallback_change<'a>(
 ) -> Result<Option<FallbackUpload<'a>>> {
 	let (key_id, key) = upload;
 	let Ok(()) = self
-		.check_uploaded_key(user_id, device_id, key_id, key)
+		.check_uploaded_key(user_id, device_id, key)
 		.await
 	else {
 		return Ok(None);

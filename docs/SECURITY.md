@@ -75,3 +75,7 @@ If a forward or reverse mapping used to reconstruct an authorization chain fails
 ### Membership request attribution
 
 For [send_join](../src/api/federation/send_join.rs) and [send_knock](../src/api/federation/send_knock.rs), carry the authenticated request origin into the incoming event handler. Keep the room, sender, membership, state-key, ACL and signature checks in place. The [legacy field check](../src/api/federation/utils.rs) validates its syntax when present. A conflicting event field cannot select another server for request processing. [Signed local tests](TESTING.md#server-identity-for-joins-and-knocks) cover both routes. A separate review including older room versions and restricted joins remains required before deployment.
+
+### Key upload diagnostics
+
+On [`/keys/upload`](https://spec.matrix.org/v1.19/client-server-api/#post_matrixclientv3keysupload) the intended keys are public, but a malformed field can carry arbitrary client data. Use fixed messages for invalid input, identical retries and unreadable stored keys. A decoder error can include the original field value even if the request itself is omitted. The [regression](TESTING.md#key-upload-diagnostics) covers the client response and server log in this upload path. It does not cover external tracing, reverse proxies or every key API.

@@ -91,3 +91,7 @@ The [key service](../src/service/users/keys.rs) keeps the fork's device-list not
 ### Keeping the fallback used
 
 Jason Volk's [`f6209c332`](https://github.com/matrix-construct/tuwunel/commit/f6209c3329de31d54386841a488e6f7b6334b4df) compares an incoming fallback with the latest stored key for that algorithm. We verified the same Apache-2.0 workspace and license blob. The MSC2732 row already had a score of 100 at the earlier merge base. We applied the upstream description and kept the [client retry results](TESTING.md#retrying-an-uploaded-fallback-key) separate from that score.
+
+### Key upload diagnostics
+
+The fork replaces raw key fields and decoder text in [device uploads](../src/api/client/keys/upload_keys.rs) and [one-time key validation](../src/service/users/keys.rs) with fixed diagnostics. [A local test](TESTING.md#key-upload-diagnostics) checks both the response and the log. A stored device key is considered missing only on a missing-record error.

@@ -724,3 +724,9 @@ TOKIO_WORKER_THREADS=2 TUWUNEL_DB_POOL_MAX_WORKERS=16 RUST_TEST_THREADS=1 nice -
 ```
 
 Use [the standalone peer command](#state-across-a-history-gap) with `key_pool_test.go` and `^TestIskraFederatedKeyPool$`. On `c0ed14614` both fixtures caught a used key reappearing in `device_unused_fallback_key_types` at the identical upload. The independent peer's earlier assertions about key order and first use passed. The native retry failed again at `0a2c85ec8`. With [the retry fix](UPSTREAM.md#keeping-the-fallback-used), the native HTTP test and all 60 users service tests passed on macOS.
+
+### Key upload diagnostics
+
+The [device upload test](../src/main/tests/device_key_read_errors.rs) adds a synthetic marker to an unchanged identity key, malformed client input and malformed one-time and fallback keys. It watches logging across the request and keeps just a Boolean. Run the [native HTTP command](#retrying-an-uploaded-fallback-key) with `--test device_key_read_errors`.
+
+At `d2009c217` the marker appeared in **both** the HTTP 400 response and the server log. The [route](../src/api/client/keys/upload_keys.rs) included decoder details when reporting malformed device keys. Diagnostics in the [key service](../src/service/users/keys.rs) could also include the original key object. The test checks the response code, the Matrix error kind and the absence of the marker while retaining the existing assertions about stored bytes and signatures. After the fix the macOS test returned HTTP 400 `M_BAD_JSON` without the marker in either place. The stored-byte checks passed.
