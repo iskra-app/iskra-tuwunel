@@ -4,8 +4,7 @@ mod keys_session;
 mod version;
 mod version_id;
 
-use ruma::{CanonicalJsonValue, UInt, UserId, serde::Raw};
-use serde::Deserialize;
+use ruma::{UInt, UserId};
 use tuwunel_core::{Error, Result};
 use tuwunel_service::Services;
 
@@ -24,22 +23,6 @@ pub(crate) use self::{
 		delete_backup_version_route, get_backup_info_route, update_backup_version_route,
 	},
 };
-
-/// Overrides ruma's internal `AlgorithmWithData` shape required by the GET
-/// `/room_keys/version[/{version}]` response serializer. Validating against
-/// this will not raise a serialization error (HTTP 500) when responding.
-#[derive(Deserialize)]
-#[expect(unused)]
-struct AlgorithmShape {
-	algorithm: Raw<CanonicalJsonValue>,
-	auth_data: Raw<CanonicalJsonValue>,
-}
-
-pub(super) fn validate_algorithm_shape<T>(raw: &Raw<T>) -> Result {
-	raw.deserialize_as_unchecked::<AlgorithmShape>()
-		.map_err(Into::into)
-		.map(drop)
-}
 
 pub(super) async fn get_count_etag(
 	services: &Services,

@@ -2,7 +2,7 @@ use axum::extract::State;
 use ruma::api::client::backup::{delete_backup_version, get_backup_info, update_backup_version};
 use tuwunel_core::{Result, err};
 
-use super::{get_count_etag, validate_algorithm_shape};
+use super::get_count_etag;
 use crate::Ruma;
 
 /// # `PUT /_matrix/client/r0/room_keys/version/{version}`
@@ -13,9 +13,6 @@ pub(crate) async fn update_backup_version_route(
 	State(services): State<crate::State>,
 	body: Ruma<update_backup_version::v3::Request>,
 ) -> Result<update_backup_version::v3::Response> {
-	validate_algorithm_shape(&body.algorithm)
-		.map_err(|e| err!(Request(BadJson("Invalid backup metadata: {e}"))))?;
-
 	services
 		.key_backups
 		.update_backup(body.sender_user(), &body.version, &body.algorithm)
@@ -42,13 +39,6 @@ pub(crate) async fn get_backup_info_route(
 				e
 			}
 		})?;
-
-	validate_algorithm_shape(&algorithm).map_err(|e| {
-		err!(Request(NotFound(
-			"Key backup does not exist at version {:?}: {e}",
-			body.version
-		)))
-	})?;
 
 	let (count, etag) = get_count_etag(&services, body.sender_user(), &body.version).await?;
 

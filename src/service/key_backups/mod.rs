@@ -15,6 +15,7 @@ use ruma::{
 	},
 	serde::Raw,
 };
+use serde_json::value::RawValue as RawJsonValue;
 use tuwunel_core::{
 	Err, Result, err, implement,
 	utils::{
@@ -29,6 +30,20 @@ type StoredKey<'a> = (Ignore, Ignore, &'a RoomId, &'a str);
 type StoredKeyVal<'a> = (StoredKey<'a>, Raw<KeyBackupData>);
 type StoredRoomKeyVal<'a> = ((Ignore, Ignore, Ignore, &'a str), Raw<KeyBackupData>);
 type VersionKey<'a> = (&'a UserId, &'a str);
+
+// Keep algorithm-specific auth data opaque, including signatures and
+// extensions. Both current and legacy algorithms require an object.
+fn algorithm_name(metadata: &Raw<BackupAlgorithm>) -> Option<String> {
+	let name = metadata.get_field::<String>("algorithm").ok()??;
+	let auth = metadata
+		.get_field::<&RawJsonValue>("auth_data")
+		.ok()??;
+	(!name.is_empty() && auth.get().starts_with('{')).then_some(name)
+}
+
+fn request_algorithm(metadata: &Raw<BackupAlgorithm>) -> Result<String> {
+	algorithm_name(metadata).ok_or_else(|| err!(Request(BadJson("Invalid backup metadata."))))
+}
 
 /// Stores and mutates versioned room key backups.
 ///
@@ -76,6 +91,7 @@ pub async fn create_backup(
 	user_id: &UserId,
 	backup_metadata: &Raw<BackupAlgorithm>,
 ) -> Result<String> {
+	request_algorithm(backup_metadata)?;
 	let _backup_lock = self.mutex.lock(user_id).await;
 	let version = self.services.globals.next_count();
 	let count = self.services.globals.next_count();
@@ -114,7 +130,7 @@ pub async fn delete_backup(&self, user_id: &UserId, version: &str) {
 		.await;
 }
 
-/// Replaces a backup version's metadata and advances its change tag.
+/// Replaces a backup version's auth data and advances its change tag.
 ///
 /// The version must already exist; read errors are returned as-is. Its metadata and fresh change
 /// tag are committed together while the user's backup lock is held.
@@ -129,20 +145,21 @@ pub async fn update_backup<'a>(
 	version: &'a str,
 	backup_metadata: &Raw<BackupAlgorithm>,
 ) -> Result<&'a str> {
-	let _backup_lock = self.mutex.lock(user_id).await;
-	let key = (user_id, version);
-	self.db
-		.backupid_algorithm
-		.qry(&key)
-		.await
-		.map_err(|e| {
-			if e.is_missing() {
-				err!(Request(NotFound("Tried to update nonexistent backup.")))
-			} else {
-				e
-			}
-		})?;
+	let algorithm = request_algorithm(backup_metadata)?;
+	let supplied = backup_metadata
+		.get_field::<String>("version")
+		.map_err(|_| err!(Request(InvalidParam("Expected a backup version string."))))?;
+	if supplied.is_some_and(|body| body != version) {
+		return Err!(Request(InvalidParam("Backup version does not match the path.")));
+	}
 
+	let _backup_lock = self.mutex.lock(user_id).await;
+	let (_, stored) = self.read_metadata(user_id, version).await?;
+	if algorithm != stored {
+		return Err!(Request(InvalidParam("Cannot change the backup algorithm.")));
+	}
+
+	let key = (user_id, version);
 	let count = self.services.globals.next_count();
 	let mut txn = self.services.db.txn();
 
@@ -187,21 +204,8 @@ pub async fn get_latest_backup(
 	user_id: &UserId,
 ) -> Result<(String, Raw<BackupAlgorithm>)> {
 	let version = self.get_latest_backup_version(user_id).await?;
-
-	let key = (user_id, version.as_str());
-	self.db
-		.backupid_algorithm
-		.qry(&key)
-		.await
-		.deserialized()
-		.map(|algorithm| (version, algorithm))
-		.map_err(|e| {
-			if e.is_missing() {
-				err!(Request(NotFound("No backup found: {e}")))
-			} else {
-				e
-			}
-		})
+	let metadata = self.get_backup(user_id, &version).await?;
+	Ok((version, metadata))
 }
 
 /// Loads the algorithm metadata for a backup version.
@@ -210,12 +214,24 @@ pub async fn get_latest_backup(
 /// [`BackupAlgorithm`].
 #[implement(Service)]
 pub async fn get_backup(&self, user_id: &UserId, version: &str) -> Result<Raw<BackupAlgorithm>> {
+	let (metadata, _) = self.read_metadata(user_id, version).await?;
+	Ok(metadata)
+}
+
+#[implement(Service)]
+async fn read_metadata(
+	&self,
+	user_id: &UserId,
+	version: &str,
+) -> Result<(Raw<BackupAlgorithm>, String)> {
 	let key = (user_id, version);
-	self.db
-		.backupid_algorithm
-		.qry(&key)
-		.await
+	let value = self.db.backupid_algorithm.qry(&key).await?;
+	let metadata = (&value)
 		.deserialized()
+		.map_err(|_| err!(Database("Unreadable backup metadata.")))?;
+	let name = algorithm_name(&metadata)
+		.ok_or_else(|| err!(Database("Invalid stored backup metadata.")))?;
+	Ok((metadata, name))
 }
 
 /// Adds a stream of room keys to the latest backup version.
@@ -241,20 +257,7 @@ where
 
 	self.check_backup_version(user_id, version)
 		.await?;
-
-	let key = (user_id, version);
-
-	self.db
-		.backupid_algorithm
-		.qry(&key)
-		.await
-		.map_err(|e| {
-			if e.is_missing() {
-				err!(Request(NotFound("Tried to update nonexistent backup.")))
-			} else {
-				e
-			}
-		})?;
+	self.get_backup(user_id, version).await?;
 
 	keys.map(Ok)
 		.try_for_each(async |(room_id, session_id, key_data)| {
